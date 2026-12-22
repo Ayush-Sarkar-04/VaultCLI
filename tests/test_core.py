@@ -1,0 +1,127 @@
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from vaultcli.cli import _shell
+from vaultcli.core import Vault, VaultError, generate_password
+
+
+class VaultTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp.name) / "test.vault"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_password_update_creates_encrypted_limited_history(self):
+        with Vault.create(self.path, "admin", "correct horse battery staple", history_limit=2) as vault:
+            credential_id = vault.add("Instagram", "person@example.com", "first-password")
+            vault.update_password(credential_id, "second-password")
+            vault.update_password(credential_id, "third-password")
+            vault.update_password(credential_id, "current-password")
+            self.assertEqual(vault.get(credential_id)["password"], "current-password")
+            self.assertEqual(
+                [item["password"] for item in vault.history(credential_id)],
+                ["third-password", "second-password"],
+            )
+
+        raw = self.path.read_bytes()
+        for plaintext in (b"first-password", b"second-password", b"third-password", b"current-password"):
+            self.assertNotIn(plaintext, raw)
+
+    def test_wrong_master_password_is_rejected(self):
+        Vault.create(self.path, "admin", "right-password").close()
+        with self.assertRaises(VaultError):
+            Vault.open(self.path, "wrong-password")
+
+    def test_vault_reopens_with_correct_master_password(self):
+        with Vault.create(self.path, "admin", "master-password") as vault:
+            credential_id = vault.add("GitHub", "person@example.com", "saved-password")
+        with Vault.open(self.path, "master-password") as vault:
+            self.assertEqual(vault.get(credential_id)["password"], "saved-password")
+
+    def test_corrupted_ciphertext_is_rejected(self):
+        with Vault.create(self.path, "admin", "master-password") as vault:
+            credential_id = vault.add("GitHub", "person@example.com", "saved-password")
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE credentials SET password = ? WHERE id = ?", (b"corrupt", credential_id))
+        with Vault.open(self.path, "master-password") as vault:
+            with self.assertRaises(VaultError):
+                vault.get(credential_id)
+
+    def test_failed_history_write_preserves_current_password(self):
+        with Vault.create(self.path, "admin", "master-password") as vault:
+            credential_id = vault.add("GitHub", "person@example.com", "current-password")
+            vault._db.execute(
+                "CREATE TRIGGER reject_history BEFORE INSERT ON password_history "
+                "BEGIN SELECT RAISE(ABORT, 'test failure'); END"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                vault.update_password(credential_id, "replacement-password")
+            self.assertEqual(vault.get(credential_id)["password"], "current-password")
+            self.assertEqual(vault.history(credential_id), [])
+
+    def test_zero_history_limit_retains_nothing(self):
+        with Vault.create(self.path, "admin", "master-password", history_limit=0) as vault:
+            credential_id = vault.add("GitHub", "person@example.com", "first-password")
+            vault.update_password(credential_id, "second-password")
+            self.assertEqual(vault.history(credential_id), [])
+
+    def test_unsupported_format_is_rejected(self):
+        Vault.create(self.path, "admin", "master-password").close()
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE metadata SET value = ? WHERE key = 'format_version'", (b"99",))
+        with self.assertRaisesRegex(VaultError, "Unsupported vault format"):
+            Vault.open(self.path, "master-password")
+
+    def test_failed_duplicate_insert_does_not_damage_existing_record(self):
+        with Vault.create(self.path, "admin", "master-password") as vault:
+            credential_id = vault.add("GitHub", "person@example.com", "original-password")
+            with self.assertRaises(VaultError):
+                vault.add("github", "person@example.com", "other-password")
+            self.assertEqual(vault.get(credential_id)["password"], "original-password")
+
+    def test_generated_password_has_required_groups(self):
+        value = generate_password(24)
+        self.assertEqual(len(value), 24)
+        self.assertTrue(any(c.islower() for c in value))
+        self.assertTrue(any(c.isupper() for c in value))
+        self.assertTrue(any(c.isdigit() for c in value))
+        self.assertTrue(any(not c.isalnum() for c in value))
+
+    def test_database_integrity(self):
+        Vault.create(self.path, "admin", "master-password").close()
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+
+    def test_shell_reuses_unlocked_vault_until_lock(self):
+        with Vault.create(self.path, "admin", "master-password") as vault:
+            vault.add("Instagram", "person@example.com", "current-password")
+            with patch("builtins.input", side_effect=["list", "show 1", "lock"]), patch(
+                "builtins.print"
+            ) as output:
+                _shell(vault)
+            rendered = "\n".join(" ".join(map(str, call.args)) for call in output.call_args_list)
+            self.assertIn("Instagram", rendered)
+            self.assertIn("Password: ********", rendered)
+            self.assertIn("Vault locked", rendered)
+
+    def test_shell_accepts_prompt_prefixed_show_by_service(self):
+        with Vault.create(self.path, "admin", "master-password") as vault:
+            vault.add("Instagram", "person@example.com", "current-password")
+            with patch("builtins.input", side_effect=["vault> show Instagram", "lock"]), patch(
+                "builtins.print"
+            ) as output:
+                _shell(vault)
+            rendered = "\n".join(" ".join(map(str, call.args)) for call in output.call_args_list)
+            self.assertIn("Service:  Instagram", rendered)
+            self.assertIn("Password: ********", rendered)
+
+
+if __name__ == "__main__":
+    unittest.main()
+

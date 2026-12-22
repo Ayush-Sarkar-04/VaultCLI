@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+import argparse
+import getpass
+import shlex
+import sys
+from pathlib import Path
+
+from .clipboard import copy_with_clear
+from .core import Vault, VaultError, generate_password
+
+
+def _password(confirm: bool = False, prompt: str = "Master password: ") -> str:
+    value = getpass.getpass(prompt)
+    if confirm and value != getpass.getpass("Confirm master password: "):
+        raise VaultError("Passwords do not match")
+    return value
+
+
+def _open(path: Path) -> Vault:
+    return Vault.open(path, _password())
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="vault", description="Portable encrypted password vault")
+    parser.add_argument("--vault", type=Path, default=Path("vault.db"), help="vault file (default: vault.db)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    init = sub.add_parser("init", help="create a vault")
+    init.add_argument("--admin", required=True)
+    init.add_argument("--history-limit", type=int, default=10)
+
+    add = sub.add_parser("add", help="add a credential")
+    add.add_argument("service")
+    add.add_argument("username")
+    add.add_argument("--website", default="")
+    add.add_argument("--generate", action="store_true")
+
+    listing = sub.add_parser("list", help="list credentials")
+    listing.add_argument("--query", default="")
+
+    show = sub.add_parser("show", help="show a credential")
+    show.add_argument("id", type=int)
+    show.add_argument("--reveal", action="store_true")
+
+    edit = sub.add_parser("edit-password", help="replace a password and archive the old one")
+    edit.add_argument("id", type=int)
+    edit.add_argument("--generate", action="store_true")
+
+    history = sub.add_parser("history", help="show password history")
+    history.add_argument("id", type=int)
+    history.add_argument("--reveal", action="store_true")
+
+    copy = sub.add_parser("copy", help="copy a password and clear it later")
+    copy.add_argument("id", type=int)
+    copy.add_argument("--history", type=int, metavar="VERSION")
+    copy.add_argument("--timeout", type=int, default=30)
+
+    generate = sub.add_parser("generate", help="generate secure passwords")
+    generate.add_argument("--length", type=int, default=20)
+    generate.add_argument("--no-symbols", action="store_true")
+    generate.add_argument("--count", type=int, default=1)
+    sub.add_parser("shell", help="unlock once and run commands interactively")
+    return parser
+
+
+def _shell(vault: Vault) -> None:
+    print("Vault unlocked. Type 'help' for commands or 'lock' to finish.")
+    while True:
+        try:
+            line = input("vault> ").strip()
+            # Accept copied terminal transcripts that include the displayed prompt.
+            if line.startswith("vault>"):
+                line = line[len("vault>"):].lstrip()
+            parts = shlex.split(line)
+        except (EOFError, KeyboardInterrupt):
+            print("\nVault locked")
+            return
+        except ValueError as exc:
+            print(f"Error: {exc}")
+            continue
+        if not parts:
+            continue
+        command, *values = parts
+        try:
+            if command in {"lock", "exit", "quit"}:
+                print("Vault locked")
+                return
+            if command == "help":
+                print("Commands: list [query], show ID [--reveal], add SERVICE USERNAME, edit ID,")
+                print("          history ID [--reveal], copy ID [timeout], generate [length], lock")
+            elif command == "list":
+                rows = vault.list(" ".join(values))
+                print("ID  SERVICE  USERNAME  WEBSITE  UPDATED")
+                for row in rows:
+                    print(f"{row['id']}  {row['service']}  {row['username']}  {row['website']}  {row['updated_at']}")
+            elif command == "show" and values:
+                try:
+                    credential_id = int(values[0])
+                except ValueError:
+                    matches = vault.list(values[0])
+                    if len(matches) != 1:
+                        print("Use a numeric ID from 'list' (for example: show 1).")
+                        continue
+                    credential_id = matches[0]["id"]
+                item = vault.get(credential_id)
+                reveal = "--reveal" in values[1:]
+                print(f"Service:  {item['service']}")
+                print(f"Username: {item['username']}")
+                print(f"Website:  {item['website']}")
+                print(f"Password: {item['password'] if reveal else '********'}")
+            elif command == "add" and len(values) >= 2:
+                credential_id = vault.add(values[0], values[1], _password(prompt="Credential password: "))
+                print(f"Added credential {credential_id}")
+            elif command == "edit" and values:
+                vault.update_password(int(values[0]), _password(prompt="New credential password: "))
+                print("Password updated; previous password archived")
+            elif command == "history" and values:
+                reveal = "--reveal" in values[1:]
+                for version, item in enumerate(vault.history(int(values[0])), 1):
+                    password = item["password"] if reveal else "********"
+                    print(f"{version}: {password}  replaced {item['replaced_at']}")
+            elif command == "copy" and values:
+                timeout = int(values[1]) if len(values) > 1 else 30
+                copy_with_clear(str(vault.get(int(values[0]))["password"]), timeout)
+                print(f"Password copied; clipboard clearing scheduled in {timeout} seconds")
+            elif command == "generate":
+                print(generate_password(int(values[0]) if values else 20))
+            else:
+                print("Unknown or incomplete command. Type 'help'.")
+        except (VaultError, RuntimeError, ValueError) as exc:
+            print(f"Error: {exc}")
+
+
+def run(args: argparse.Namespace) -> None:
+    if args.command == "init":
+        with Vault.create(args.vault, args.admin, _password(confirm=True), args.history_limit):
+            pass
+        print(f"Created encrypted vault: {args.vault}")
+        return
+    if args.command == "generate":
+        if not 1 <= args.count <= 20:
+            raise VaultError("Count must be between 1 and 20")
+        for _ in range(args.count):
+            print(generate_password(args.length, not args.no_symbols))
+        return
+
+    with _open(args.vault) as vault:
+        if args.command == "shell":
+            _shell(vault)
+        elif args.command == "add":
+            password = generate_password() if args.generate else _password(prompt="Credential password: ")
+            credential_id = vault.add(args.service, args.username, password, args.website)
+            print(f"Added credential {credential_id}")
+            if args.generate:
+                print("Generated password saved; use 'copy' to retrieve it")
+        elif args.command == "list":
+            rows = vault.list(args.query)
+            print("ID  SERVICE  USERNAME  WEBSITE  UPDATED")
+            for row in rows:
+                print(f"{row['id']}  {row['service']}  {row['username']}  {row['website']}  {row['updated_at']}")
+        elif args.command == "show":
+            item = vault.get(args.id)
+            print(f"Service:  {item['service']}")
+            print(f"Username: {item['username']}")
+            print(f"Website:  {item['website']}")
+            print(f"Password: {item['password'] if args.reveal else '********'}")
+        elif args.command == "edit-password":
+            new = generate_password() if args.generate else _password(prompt="New credential password: ")
+            vault.update_password(args.id, new)
+            print("Password updated; previous password archived")
+        elif args.command == "history":
+            for version, item in enumerate(vault.history(args.id), 1):
+                password = item["password"] if args.reveal else "********"
+                print(f"{version}: {password}  replaced {item['replaced_at']}")
+        elif args.command == "copy":
+            if args.history is None:
+                value = str(vault.get(args.id)["password"])
+            else:
+                versions = vault.history(args.id)
+                if not 1 <= args.history <= len(versions):
+                    raise VaultError("History version not found")
+                value = str(versions[args.history - 1]["password"])
+            copy_with_clear(value, args.timeout)
+            print(f"Password copied; clipboard clearing scheduled in {args.timeout} seconds")
+
+
+def main() -> None:
+    try:
+        run(_parser().parse_args())
+    except (VaultError, RuntimeError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
+
