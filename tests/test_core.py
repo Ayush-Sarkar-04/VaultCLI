@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from vaultcli.cli import _shell
+from vaultcli.cli import _parser, _shell, run
 from vaultcli.core import Vault, VaultError, generate_password
 
 
@@ -120,6 +120,44 @@ class VaultTests(unittest.TestCase):
             rendered = "\n".join(" ".join(map(str, call.args)) for call in output.call_args_list)
             self.assertIn("Service:  Instagram", rendered)
             self.assertIn("Password: ********", rendered)
+
+    def test_delete_removes_credential_and_history(self):
+        with Vault.create(self.path, "admin", "master-password") as vault:
+            credential_id = vault.add("Instagram", "person@example.com", "first-password")
+            vault.update_password(credential_id, "second-password")
+            vault.delete(credential_id)
+            with self.assertRaises(VaultError):
+                vault.get(credential_id)
+            with self.assertRaises(VaultError):
+                vault.history(credential_id)
+            self.assertEqual(
+                vault._db.execute("SELECT COUNT(*) FROM password_history WHERE credential_id = ?", (credential_id,)).fetchone()[0],
+                0,
+            )
+
+    def test_delete_missing_credential_reports_error(self):
+        with Vault.create(self.path, "admin", "master-password") as vault:
+            with self.assertRaisesRegex(VaultError, "not found"):
+                vault.delete(999)
+
+    def test_one_command_show_accepts_service_name(self):
+        with Vault.create(self.path, "admin", "master-password") as vault:
+            vault.add("Instagram", "person@example.com", "current-password")
+        args = _parser().parse_args(["--vault", str(self.path), "show", "Instagram"])
+        with patch("vaultcli.cli._password", return_value="master-password"), patch("builtins.print") as output:
+            run(args)
+        rendered = "\n".join(" ".join(map(str, call.args)) for call in output.call_args_list)
+        self.assertIn("Service:  Instagram", rendered)
+        self.assertIn("Password: ********", rendered)
+
+    def test_one_command_show_rejects_ambiguous_service_name(self):
+        with Vault.create(self.path, "admin", "master-password") as vault:
+            vault.add("Instagram", "one@example.com", "first-password")
+            vault.add("Instagram", "two@example.com", "second-password")
+        args = _parser().parse_args(["--vault", str(self.path), "show", "Instagram"])
+        with patch("vaultcli.cli._password", return_value="master-password"):
+            with self.assertRaisesRegex(VaultError, "exactly one"):
+                run(args)
 
 
 if __name__ == "__main__":

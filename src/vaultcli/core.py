@@ -185,6 +185,12 @@ class Vault:
         result["password"] = _decrypt(self._key, row["password"], f"credential:{credential_id}".encode())
         return result
 
+    def delete(self, credential_id: int) -> None:
+        with self._transaction():
+            cursor = self._db.execute("DELETE FROM credentials WHERE id = ?", (credential_id,))
+            if cursor.rowcount == 0:
+                raise VaultError(f"Credential {credential_id} not found")
+
     def update_password(self, credential_id: int, new_password: str) -> None:
         if not new_password:
             raise VaultError("Password cannot be empty")

@@ -40,8 +40,11 @@ def _parser() -> argparse.ArgumentParser:
     listing.add_argument("--query", default="")
 
     show = sub.add_parser("show", help="show a credential")
-    show.add_argument("id", type=int)
+    show.add_argument("id", help="credential ID or service name")
     show.add_argument("--reveal", action="store_true")
+
+    delete = sub.add_parser("delete", help="delete a credential and its password history")
+    delete.add_argument("id", type=int)
 
     edit = sub.add_parser("edit-password", help="replace a password and archive the old one")
     edit.add_argument("id", type=int)
@@ -87,8 +90,8 @@ def _shell(vault: Vault) -> None:
                 print("Vault locked")
                 return
             if command == "help":
-                print("Commands: list [query], show ID [--reveal], add SERVICE USERNAME, edit ID,")
-                print("          history ID [--reveal], copy ID [timeout], generate [length], lock")
+                print("Commands: list [query], show ID|SERVICE [--reveal], add SERVICE USERNAME, edit ID,")
+                print("          delete ID, history ID [--reveal], copy ID [timeout], generate [length], lock")
             elif command == "list":
                 rows = vault.list(" ".join(values))
                 print("ID  SERVICE  USERNAME  WEBSITE  UPDATED")
@@ -98,9 +101,9 @@ def _shell(vault: Vault) -> None:
                 try:
                     credential_id = int(values[0])
                 except ValueError:
-                    matches = vault.list(values[0])
+                    matches = [row for row in vault.list(values[0]) if row["service"].casefold() == values[0].casefold()]
                     if len(matches) != 1:
-                        print("Use a numeric ID from 'list' (for example: show 1).")
+                        print("Service name must match exactly one entry; use its numeric ID instead.")
                         continue
                     credential_id = matches[0]["id"]
                 item = vault.get(credential_id)
@@ -115,6 +118,9 @@ def _shell(vault: Vault) -> None:
             elif command == "edit" and values:
                 vault.update_password(int(values[0]), _password(prompt="New credential password: "))
                 print("Password updated; previous password archived")
+            elif command == "delete" and values:
+                vault.delete(int(values[0]))
+                print(f"Deleted credential {values[0]} and its password history")
             elif command == "history" and values:
                 reveal = "--reveal" in values[1:]
                 for version, item in enumerate(vault.history(int(values[0])), 1):
@@ -160,7 +166,14 @@ def run(args: argparse.Namespace) -> None:
             for row in rows:
                 print(f"{row['id']}  {row['service']}  {row['username']}  {row['website']}  {row['updated_at']}")
         elif args.command == "show":
-            item = vault.get(args.id)
+            try:
+                credential_id = int(args.id)
+            except ValueError:
+                matches = [row for row in vault.list(args.id) if row["service"].casefold() == args.id.casefold()]
+                if len(matches) != 1:
+                    raise VaultError("Service name must match exactly one entry; use its numeric ID instead")
+                credential_id = matches[0]["id"]
+            item = vault.get(credential_id)
             print(f"Service:  {item['service']}")
             print(f"Username: {item['username']}")
             print(f"Website:  {item['website']}")
@@ -169,6 +182,9 @@ def run(args: argparse.Namespace) -> None:
             new = generate_password() if args.generate else _password(prompt="New credential password: ")
             vault.update_password(args.id, new)
             print("Password updated; previous password archived")
+        elif args.command == "delete":
+            vault.delete(args.id)
+            print(f"Deleted credential {args.id} and its password history")
         elif args.command == "history":
             for version, item in enumerate(vault.history(args.id), 1):
                 password = item["password"] if args.reveal else "********"
