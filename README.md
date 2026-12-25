@@ -2,7 +2,7 @@
 
 VaultCLI is a Python command-line password manager. It stores credentials locally in a SQLite vault, encrypts passwords, and keeps a configurable history when a password changes.
 
-The current release supports one master password per vault. Family and team accounts, private and shared areas, and member roles are planned.
+Version 0.5.0 adds password health checks and individual member logins. Members currently share access to all credentials. Private areas and fine-grained roles are planned.
 
 ## Installation
 
@@ -25,7 +25,7 @@ vault --vault family.vault list
 vault --vault family.vault show 1
 ```
 
-The CLI prompts for passwords without displaying them. The admin name is a label in this release and does not create a separate login.
+The CLI prompts for passwords without displaying them. Commands without `--member` unlock as the administrator.
 
 ## Commands
 
@@ -39,6 +39,23 @@ The CLI prompts for passwords without displaying them. The admin name is a label
 | View history | `vault --vault family.vault history 1` |
 | Copy a password | `vault --vault family.vault copy 1 --timeout 30` |
 | Delete an entry and its history | `vault --vault family.vault delete 1` |
+| Check password health | `vault --vault family.vault health` |
+| Check one entry | `vault --vault family.vault health 1` |
+
+Health checks flag short passwords, low character variety, a small set of common patterns, and reuse across current credentials. They also warn after adding or changing a password. These local heuristics cannot guarantee strength and do not check breach databases.
+
+## Member logins
+
+```powershell
+vault --vault family.vault member add alice
+vault --vault family.vault member list
+vault --vault family.vault --member alice shell
+vault --vault family.vault member remove alice
+```
+
+The administrator sets each member's password when adding them. Existing v0.3.0 vaults can be opened with the original master password; the member table is created on unlock. Back up the vault before upgrading.
+
+All members can read and change all credentials. The CLI reserves member management and restore for the administrator. Each member unlocks the same vault key, so these restrictions are application-level and do not protect against a member modifying the database or application. Removing a member cannot revoke copies of a vault or key already obtained. Use trusted devices and members.
 
 Set the history limit when creating a vault with `init --admin ayush --history-limit 10`. Use `history 1 --reveal` to display old passwords. A service name must identify exactly one entry.
 
@@ -77,6 +94,6 @@ GitHub Actions runs the test suite on pushes and pull requests.
 
 ## Project status
 
-Implemented features include password encryption, credential management, password history, generation, clipboard copying, an interactive shell, audit logging, and backup and restore.
+Implemented features include password encryption, credential management, password history, generation, clipboard copying, an interactive shell, audit logging, backup and restore, health checks, and member logins.
 
-Planned work includes member accounts, private and shared credentials, roles, and password strength and reuse checks. The current vault has no synchronization or merge support. See [SECURITY.md](SECURITY.md) for limitations before using it.
+Planned work includes private and shared credentials and finer role permissions. The current vault has no synchronization or merge support. See [SECURITY.md](SECURITY.md) for limitations before using it.

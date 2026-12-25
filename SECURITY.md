@@ -8,7 +8,9 @@ VaultCLI is a portfolio project and has not received an independent security aud
 - A random vault key encrypts current and historical passwords using AES-256-GCM. Each encryption uses a fresh nonce and context-specific authenticated data.
 - Password changes and history updates occur in one SQLite transaction. History retention is set when the vault is created.
 - Passwords are entered through hidden prompts. Explicit reveal commands print passwords to the terminal.
-- One master password unlocks the vault. The admin label does not enforce permissions or provide separate member accounts.
+- The administrator's master password and each member's password independently wrap the same vault key using separate Argon2id salts. Passwords are not stored.
+- All members can read and change all credentials. Member management and restore are restricted to the administrator in the application. These checks cannot stop a member who has the vault key from modifying a copy of the database or application.
+- Removing a member prevents future logins to the updated file through the CLI. It cannot revoke an already copied vault or key. Rotate the vault and affected credentials if access must be revoked securely.
 
 ## Backups and restore
 
@@ -18,7 +20,9 @@ Restore checks database integrity and decrypts the stored passwords with the bac
 
 ## Audit and clipboard
 
-The local audit log records credential additions, password changes, deletions, and backup and restore events from this release onward. It contains action names, credential IDs when applicable, and timestamps. Someone with write access to the vault can alter the log.
+The local audit log records credential additions, password changes, deletions, member additions and removals, and backup and restore events. It contains action names, credential IDs when applicable, and timestamps. It does not identify the acting member. Someone with write access to the vault can alter the log.
+
+Password health checks compare current passwords locally and use simple length, variety and common-pattern heuristics. They do not guarantee strength or check for breaches.
 
 Clipboard clearing is best effort. The helper clears the clipboard after the requested delay only if its contents have not changed. Other local programs may read the clipboard before it clears.
 
@@ -27,4 +31,4 @@ Clipboard clearing is best effort. The helper clears the clipboard after the req
 - Python cannot guarantee immediate removal of decrypted strings or keys from memory.
 - Metadata is not encrypted. Restrict access to vault files and avoid committing them to Git.
 - There is no password recovery, automatic synchronization, or conflict merging.
-- Separate member keys, private and shared areas, and role permissions are planned.
+- Private and shared areas, fine-grained roles, and secure key rotation are planned.

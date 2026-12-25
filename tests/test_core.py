@@ -187,6 +187,63 @@ class VaultTests(unittest.TestCase):
             self.assertEqual(safety.read_bytes(), b"existing safety copy")
             self.assertEqual(vault.get(1)["password"], "original-password")
 
+    def test_health_detects_weak_and_reused_without_returning_secrets(self):
+        with Vault.create(self.path, "admin", "master-password") as vault:
+            vault.add("One", "a", "password123")
+            vault.add("Two", "b", "password123")
+            vault.add("Three", "c", "x7B!m9Q@z4R#s2")
+            report = vault.health()
+            by_service = {row["service"]: row for row in report}
+            self.assertTrue(by_service["One"]["weak"])
+            self.assertTrue(by_service["Two"]["reused"])
+            self.assertFalse(by_service["Three"]["weak"])
+            self.assertFalse(by_service["Three"]["reused"])
+            self.assertNotIn("password123", str(report))
+
+    def test_member_login_and_admin_boundaries(self):
+        backup = self.path.with_name("backup.vault")
+        with Vault.create(self.path, "admin", "master-password") as vault:
+            vault.add("GitHub", "person", "secret-value")
+            vault.add_member("alice", "alice-password")
+            self.assertEqual(vault.members(), ["admin", "alice"])
+            with self.assertRaises(VaultError):
+                vault.add_member("ALICE", "other")
+            vault.backup(backup)
+        self.assertNotIn(b"alice-password", self.path.read_bytes())
+        with self.assertRaises(VaultError):
+            Vault.open(self.path, "master-password", "alice")
+        with self.assertRaises(VaultError):
+            Vault.open(self.path, "alice-password")
+        with Vault.open(self.path, "alice-password", "alice") as vault:
+            self.assertFalse(vault.is_admin)
+            self.assertEqual(vault.get(1)["password"], "secret-value")
+            for operation in (lambda: vault.add_member("bob", "pw"),
+                              lambda: vault.remove_member("alice"),
+                              lambda: vault.restore(backup, "master-password")):
+                with self.assertRaisesRegex(VaultError, "administrator"):
+                    operation()
+        with Vault.open(self.path, "master-password", "admin") as vault:
+            vault.remove_member("alice")
+        with self.assertRaises(VaultError):
+            Vault.open(self.path, "alice-password", "alice")
+
+    def test_legacy_vault_gets_member_table_after_admin_unlock(self):
+        Vault.create(self.path, "admin", "master-password").close()
+        with sqlite3.connect(self.path) as db:
+            db.execute("DROP TABLE members")
+        with Vault.open(self.path, "master-password") as vault:
+            vault.add_member("alice", "alice-password")
+        with Vault.open(self.path, "alice-password", "alice") as vault:
+            self.assertEqual(vault.member, "alice")
+
+    def test_member_cli_uses_selected_login(self):
+        with Vault.create(self.path, "admin", "master-password") as vault:
+            vault.add_member("alice", "alice-password")
+        args = _parser().parse_args(["--vault", str(self.path), "--member", "alice", "health"])
+        with patch("vaultcli.cli._password", return_value="alice-password"), patch("builtins.print") as output:
+            run(args)
+        self.assertTrue(output.called)
+
 
 if __name__ == "__main__":
     unittest.main()

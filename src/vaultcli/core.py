@@ -3,6 +3,7 @@ from __future__ import annotations
 import secrets
 import sqlite3
 import string
+from collections import Counter
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,10 +42,12 @@ def _decrypt(key: bytes, payload: bytes, aad: bytes) -> str:
 
 
 class Vault:
-    def __init__(self, path: str | Path, key: bytes, connection: sqlite3.Connection):
+    def __init__(self, path: str | Path, key: bytes, connection: sqlite3.Connection, member: str, admin: bool):
         self.path = Path(path)
         self._key = key
         self._db = connection
+        self.member = member
+        self.is_admin = admin
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA foreign_keys = ON")
 
@@ -87,6 +90,7 @@ class Vault:
                     credential_id INTEGER,
                     occurred_at TEXT NOT NULL
                 );
+                CREATE TABLE members (name TEXT PRIMARY KEY COLLATE NOCASE, salt BLOB NOT NULL, wrapped_key BLOB NOT NULL);
                 """
             )
             salt = secrets.token_bytes(16)
@@ -102,14 +106,14 @@ class Vault:
             }
             db.executemany("INSERT INTO metadata(key, value) VALUES (?, ?)", metadata.items())
             db.commit()
-            return cls(path, vault_key, db)
+            return cls(path, vault_key, db, admin.strip(), True)
         except Exception:
             db.close()
             path.unlink(missing_ok=True)
             raise
 
     @classmethod
-    def open(cls, path: str | Path, password: str) -> Vault:
+    def open(cls, path: str | Path, password: str, member: str | None = None) -> Vault:
         path = Path(path)
         if not path.is_file():
             raise VaultError(f"Vault not found: {path}")
@@ -118,8 +122,18 @@ class Vault:
             rows = dict(db.execute("SELECT key, value FROM metadata"))
             if rows.get("format_version") != b"1":
                 raise VaultError("Unsupported vault format version")
-            wrapping_key = _derive_key(password, rows["salt"])
-            key = bytes.fromhex(_decrypt(wrapping_key, rows["wrapped_key"], b"vault-key-v1"))
+            admin_name = rows["admin"].decode()
+            is_admin = member is None or member.casefold() == admin_name.casefold()
+            if is_admin:
+                salt, wrapped, aad = rows["salt"], rows["wrapped_key"], b"vault-key-v1"
+            else:
+                record = db.execute("SELECT name, salt, wrapped_key FROM members WHERE name = ?", (member,)).fetchone()
+                if record is None:
+                    raise VaultError("Invalid member credentials")
+                salt, wrapped = record[1], record[2]
+                aad = ("member-key-v1:" + record[0]).encode()
+            wrapping_key = _derive_key(password, salt)
+            key = bytes.fromhex(_decrypt(wrapping_key, wrapped, aad))
             if len(key) != 32:
                 raise ValueError("Invalid vault key")
             db.execute("PRAGMA journal_mode = DELETE")
@@ -127,8 +141,9 @@ class Vault:
                 "CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY, action TEXT NOT NULL, "
                 "credential_id INTEGER, occurred_at TEXT NOT NULL)"
             )
+            db.execute("CREATE TABLE IF NOT EXISTS members (name TEXT PRIMARY KEY COLLATE NOCASE, salt BLOB NOT NULL, wrapped_key BLOB NOT NULL)")
             db.commit()
-            return cls(path, key, db)
+            return cls(path, key, db, admin_name if is_admin else record[0], is_admin)
         except (sqlite3.Error, KeyError, ValueError, VaultError) as exc:
             try:
                 db.close()
@@ -165,6 +180,45 @@ class Vault:
             "INSERT INTO audit_log(action, credential_id, occurred_at) VALUES (?, ?, ?)",
             (action, credential_id, _now()),
         )
+
+    def _require_admin(self) -> None:
+        if not self.is_admin:
+            raise VaultError("Only the vault administrator can manage members or restore backups")
+
+    def members(self) -> list[str]:
+        self._require_admin()
+        admin = self._db.execute("SELECT value FROM metadata WHERE key = 'admin'").fetchone()[0].decode()
+        return [admin] + [row[0] for row in self._db.execute("SELECT name FROM members ORDER BY name")]
+
+    def add_member(self, name: str, password: str) -> None:
+        self._require_admin()
+        name = name.strip()
+        if not name or any(existing.casefold() == name.casefold() for existing in self.members()):
+            raise VaultError("Member name is empty or already exists")
+        if not password:
+            raise VaultError("Member password cannot be empty")
+        salt = secrets.token_bytes(16)
+        wrapped = _encrypt(_derive_key(password, salt), self._key.hex(), ("member-key-v1:" + name).encode())
+        with self._transaction():
+            self._db.execute("INSERT INTO members VALUES (?, ?, ?)", (name, salt, wrapped))
+            self._audit("member_added")
+
+    def remove_member(self, name: str) -> None:
+        self._require_admin()
+        with self._transaction():
+            cursor = self._db.execute("DELETE FROM members WHERE name = ?", (name,))
+            if not cursor.rowcount:
+                raise VaultError("Member not found or cannot remove administrator")
+            self._audit("member_removed")
+
+    def health(self) -> list[dict[str, object]]:
+        entries = [(row["id"], row["service"], self.get(row["id"])["password"]) for row in self.list()]
+        counts = Counter(password for _, _, password in entries)
+        return [
+            {"id": ident, "service": service, "weak": password_is_weak(password),
+             "reused": counts[password] > 1}
+            for ident, service, password in entries
+        ]
 
     @property
     def history_limit(self) -> int:
@@ -282,6 +336,7 @@ class Vault:
             raise
 
     def restore(self, source: str | Path, password: str) -> Path:
+        self._require_admin()
         source = Path(source)
         if not source.is_file() or source.samefile(self.path):
             raise VaultError("Backup file not found or is the active vault")
@@ -317,6 +372,12 @@ class Vault:
             return safety_path
         except (sqlite3.Error, KeyError, ValueError, OSError) as exc:
             raise VaultError("Backup restore failed. Any safety copy has been retained.") from exc
+
+
+def password_is_weak(password: str) -> bool:
+    """A local heuristic, not a guarantee of password strength."""
+    common = ("password", "qwerty", "letmein", "123456", "admin")
+    return len(password) < 12 or len(set(password)) < 6 or any(word in password.casefold() for word in common)
 
 
 def generate_password(length: int = 20, symbols: bool = True) -> str:

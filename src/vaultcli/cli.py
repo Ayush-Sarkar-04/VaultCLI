@@ -12,18 +12,16 @@ from .core import Vault, VaultError, generate_password
 
 def _password(confirm: bool = False, prompt: str = "Master password: ") -> str:
     value = getpass.getpass(prompt)
-    if confirm and value != getpass.getpass("Confirm master password: "):
+    confirmation = "Confirm member password: " if prompt == "New member password: " else "Confirm master password: "
+    if confirm and value != getpass.getpass(confirmation):
         raise VaultError("Passwords do not match")
     return value
-
-
-def _open(path: Path) -> Vault:
-    return Vault.open(path, _password())
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="vault", description="Portable encrypted password vault")
     parser.add_argument("--vault", type=Path, default=Path("vault.db"), help="vault file (default: vault.db)")
+    parser.add_argument("--member", help="member name (default: vault administrator)")
     sub = parser.add_subparsers(dest="command", required=True)
 
     init = sub.add_parser("init", help="create a vault")
@@ -69,6 +67,13 @@ def _parser() -> argparse.ArgumentParser:
     generate.add_argument("--no-symbols", action="store_true")
     generate.add_argument("--count", type=int, default=1)
     sub.add_parser("shell", help="unlock once and run commands interactively")
+    health = sub.add_parser("health", help="check current passwords for weakness and reuse")
+    health.add_argument("id", nargs="?", type=int, help="optional credential ID")
+    member = sub.add_parser("member", help="manage member logins as administrator")
+    member_sub = member.add_subparsers(dest="member_command", required=True)
+    member_sub.add_parser("list")
+    member_sub.add_parser("add").add_argument("name")
+    member_sub.add_parser("remove").add_argument("name")
     return parser
 
 
@@ -97,7 +102,7 @@ def _shell(vault: Vault) -> None:
             if command == "help":
                 print("Commands: list [query], show ID|SERVICE [--reveal], add SERVICE USERNAME, edit ID,")
                 print("          delete ID, history ID [--reveal], copy ID [timeout], audit, backup PATH, restore PATH")
-                print("          generate [length], lock")
+                print("          health [ID], generate [length], lock")
             elif command == "list":
                 rows = vault.list(" ".join(values))
                 print("ID  SERVICE  USERNAME  WEBSITE  UPDATED")
@@ -121,14 +126,18 @@ def _shell(vault: Vault) -> None:
             elif command == "add" and len(values) >= 2:
                 credential_id = vault.add(values[0], values[1], _password(prompt="Credential password: "))
                 print(f"Added credential {credential_id}")
+                _warn_health(vault, credential_id)
             elif command == "edit" and values:
                 vault.update_password(int(values[0]), _password(prompt="New credential password: "))
                 print("Password updated; previous password archived")
+                _warn_health(vault, int(values[0]))
             elif command == "delete" and values:
                 vault.delete(int(values[0]))
                 print(f"Deleted credential {values[0]} and its password history")
             elif command == "audit":
                 _print_audit(vault, int(values[0]) if values else 100)
+            elif command == "health":
+                _print_health(vault, int(values[0]) if values else None)
             elif command == "backup" and values:
                 print(f"Encrypted backup created: {vault.backup(values[0])}")
             elif command == "restore" and values:
@@ -155,6 +164,26 @@ def _print_audit(vault: Vault, limit: int) -> None:
         print(f"{row['occurred_at']}  {row['action']}  credential={row['credential_id'] or '-'}")
 
 
+def _print_health(vault: Vault, credential_id: int | None = None) -> None:
+    rows = vault.health()
+    if credential_id is not None:
+        rows = [row for row in rows if row["id"] == credential_id]
+        if not rows:
+            raise VaultError(f"Credential {credential_id} not found")
+    print("ID  SERVICE  HEALTH")
+    for row in rows:
+        flags = [label for key, label in (("weak", "Weak"), ("reused", "Reused")) if row[key]]
+        print(f"{row['id']}  {row['service']}  {', '.join(flags) or 'No warnings'}")
+
+
+def _warn_health(vault: Vault, credential_id: int) -> None:
+    row = next(row for row in vault.health() if row["id"] == credential_id)
+    if row["weak"]:
+        print("Warning: password may be weak")
+    if row["reused"]:
+        print("Warning: password is reused by another credential")
+
+
 def _restore(vault: Vault, source: str) -> None:
     if input("Restore replaces the active vault. Type RESTORE to continue: ") != "RESTORE":
         print("Restore cancelled")
@@ -176,13 +205,14 @@ def run(args: argparse.Namespace) -> None:
             print(generate_password(args.length, not args.no_symbols))
         return
 
-    with _open(args.vault) as vault:
+    with Vault.open(args.vault, _password(), args.member) as vault:
         if args.command == "shell":
             _shell(vault)
         elif args.command == "add":
             password = generate_password() if args.generate else _password(prompt="Credential password: ")
             credential_id = vault.add(args.service, args.username, password, args.website)
             print(f"Added credential {credential_id}")
+            _warn_health(vault, credential_id)
             if args.generate:
                 print("Generated password saved; use 'copy' to retrieve it")
         elif args.command == "list":
@@ -207,11 +237,25 @@ def run(args: argparse.Namespace) -> None:
             new = generate_password() if args.generate else _password(prompt="New credential password: ")
             vault.update_password(args.id, new)
             print("Password updated; previous password archived")
+            _warn_health(vault, args.id)
         elif args.command == "delete":
             vault.delete(args.id)
             print(f"Deleted credential {args.id} and its password history")
         elif args.command == "audit":
             _print_audit(vault, args.limit)
+        elif args.command == "health":
+            _print_health(vault, args.id)
+        elif args.command == "member":
+            if args.member_command == "list":
+                for name in vault.members():
+                    print(name)
+            elif args.member_command == "add":
+                vault._require_admin()
+                vault.add_member(args.name, _password(confirm=True, prompt="New member password: "))
+                print("Member added")
+            else:
+                vault.remove_member(args.name)
+                print("Member removed")
         elif args.command == "backup":
             print(f"Encrypted backup created: {vault.backup(args.destination)}")
         elif args.command == "restore":
