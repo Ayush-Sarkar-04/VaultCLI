@@ -46,6 +46,11 @@ def _parser() -> argparse.ArgumentParser:
     delete = sub.add_parser("delete", help="delete a credential and its password history")
     delete.add_argument("id", type=int)
 
+    audit = sub.add_parser("audit", help="show recent vault changes")
+    audit.add_argument("--limit", type=int, default=100)
+    sub.add_parser("backup", help="create an encrypted vault backup").add_argument("destination")
+    sub.add_parser("restore", help="restore an encrypted vault backup").add_argument("source")
+
     edit = sub.add_parser("edit-password", help="replace a password and archive the old one")
     edit.add_argument("id", type=int)
     edit.add_argument("--generate", action="store_true")
@@ -91,7 +96,8 @@ def _shell(vault: Vault) -> None:
                 return
             if command == "help":
                 print("Commands: list [query], show ID|SERVICE [--reveal], add SERVICE USERNAME, edit ID,")
-                print("          delete ID, history ID [--reveal], copy ID [timeout], generate [length], lock")
+                print("          delete ID, history ID [--reveal], copy ID [timeout], audit, backup PATH, restore PATH")
+                print("          generate [length], lock")
             elif command == "list":
                 rows = vault.list(" ".join(values))
                 print("ID  SERVICE  USERNAME  WEBSITE  UPDATED")
@@ -121,6 +127,12 @@ def _shell(vault: Vault) -> None:
             elif command == "delete" and values:
                 vault.delete(int(values[0]))
                 print(f"Deleted credential {values[0]} and its password history")
+            elif command == "audit":
+                _print_audit(vault, int(values[0]) if values else 100)
+            elif command == "backup" and values:
+                print(f"Encrypted backup created: {vault.backup(values[0])}")
+            elif command == "restore" and values:
+                _restore(vault, values[0])
             elif command == "history" and values:
                 reveal = "--reveal" in values[1:]
                 for version, item in enumerate(vault.history(int(values[0])), 1):
@@ -136,6 +148,19 @@ def _shell(vault: Vault) -> None:
                 print("Unknown or incomplete command. Type 'help'.")
         except (VaultError, RuntimeError, ValueError) as exc:
             print(f"Error: {exc}")
+
+
+def _print_audit(vault: Vault, limit: int) -> None:
+    for row in vault.audit_log(limit):
+        print(f"{row['occurred_at']}  {row['action']}  credential={row['credential_id'] or '-'}")
+
+
+def _restore(vault: Vault, source: str) -> None:
+    if input("Restore replaces the active vault. Type RESTORE to continue: ") != "RESTORE":
+        print("Restore cancelled")
+        return
+    safety = vault.restore(source, _password(prompt="Backup master password: "))
+    print(f"Backup restored. Previous vault saved to: {safety}")
 
 
 def run(args: argparse.Namespace) -> None:
@@ -185,6 +210,12 @@ def run(args: argparse.Namespace) -> None:
         elif args.command == "delete":
             vault.delete(args.id)
             print(f"Deleted credential {args.id} and its password history")
+        elif args.command == "audit":
+            _print_audit(vault, args.limit)
+        elif args.command == "backup":
+            print(f"Encrypted backup created: {vault.backup(args.destination)}")
+        elif args.command == "restore":
+            _restore(vault, args.source)
         elif args.command == "history":
             for version, item in enumerate(vault.history(args.id), 1):
                 password = item["password"] if args.reveal else "********"

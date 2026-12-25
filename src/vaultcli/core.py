@@ -3,7 +3,7 @@ from __future__ import annotations
 import secrets
 import sqlite3
 import string
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -81,6 +81,12 @@ class Vault:
                     password BLOB NOT NULL,
                     replaced_at TEXT NOT NULL
                 );
+                CREATE TABLE audit_log (
+                    id INTEGER PRIMARY KEY,
+                    action TEXT NOT NULL,
+                    credential_id INTEGER,
+                    occurred_at TEXT NOT NULL
+                );
                 """
             )
             salt = secrets.token_bytes(16)
@@ -109,12 +115,19 @@ class Vault:
             raise VaultError(f"Vault not found: {path}")
         try:
             db = sqlite3.connect(path)
-            db.execute("PRAGMA journal_mode = DELETE")
             rows = dict(db.execute("SELECT key, value FROM metadata"))
             if rows.get("format_version") != b"1":
                 raise VaultError("Unsupported vault format version")
             wrapping_key = _derive_key(password, rows["salt"])
             key = bytes.fromhex(_decrypt(wrapping_key, rows["wrapped_key"], b"vault-key-v1"))
+            if len(key) != 32:
+                raise ValueError("Invalid vault key")
+            db.execute("PRAGMA journal_mode = DELETE")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY, action TEXT NOT NULL, "
+                "credential_id INTEGER, occurred_at TEXT NOT NULL)"
+            )
+            db.commit()
             return cls(path, key, db)
         except (sqlite3.Error, KeyError, ValueError, VaultError) as exc:
             try:
@@ -147,6 +160,12 @@ class Vault:
             self._db.rollback()
             raise
 
+    def _audit(self, action: str, credential_id: int | None = None) -> None:
+        self._db.execute(
+            "INSERT INTO audit_log(action, credential_id, occurred_at) VALUES (?, ?, ?)",
+            (action, credential_id, _now()),
+        )
+
     @property
     def history_limit(self) -> int:
         row = self._db.execute("SELECT value FROM metadata WHERE key = 'history_limit'").fetchone()
@@ -165,6 +184,7 @@ class Vault:
                 credential_id = cursor.lastrowid
                 encrypted = _encrypt(self._key, password, f"credential:{credential_id}".encode())
                 self._db.execute("UPDATE credentials SET password = ? WHERE id = ?", (encrypted, credential_id))
+                self._audit("credential_added", credential_id)
             return credential_id
         except sqlite3.IntegrityError as exc:
             raise VaultError("That service and username already exist") from exc
@@ -190,6 +210,7 @@ class Vault:
             cursor = self._db.execute("DELETE FROM credentials WHERE id = ?", (credential_id,))
             if cursor.rowcount == 0:
                 raise VaultError(f"Credential {credential_id} not found")
+            self._audit("credential_deleted", credential_id)
 
     def update_password(self, credential_id: int, new_password: str) -> None:
         if not new_password:
@@ -209,6 +230,7 @@ class Vault:
                 "UPDATE credentials SET password = ?, updated_at = ? WHERE id = ?",
                 (current_encrypted, now, credential_id),
             )
+            self._audit("password_changed", credential_id)
             limit = self.history_limit
             self._db.execute(
                 "DELETE FROM password_history WHERE credential_id = ? AND id NOT IN "
@@ -230,6 +252,71 @@ class Vault:
             }
             for row in rows
         ]
+
+    def audit_log(self, limit: int = 100) -> list[sqlite3.Row]:
+        if not 1 <= limit <= 1000:
+            raise VaultError("Audit limit must be between 1 and 1000")
+        return self._db.execute(
+            "SELECT action, credential_id, occurred_at FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+
+    def backup(self, destination: str | Path) -> Path:
+        destination = Path(destination)
+        if destination.resolve() == self.path.resolve():
+            raise VaultError("Backup destination must differ from the active vault")
+        if destination.exists():
+            raise VaultError(f"Backup already exists: {destination}")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            destination.touch(exist_ok=False)
+            with closing(sqlite3.connect(destination)) as backup_db:
+                self._db.backup(backup_db)
+            with closing(sqlite3.connect(destination)) as check_db:
+                if check_db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise VaultError("Backup integrity check failed")
+            with self._transaction():
+                self._audit("backup_created")
+            return destination
+        except Exception:
+            # Keep any created file for inspection; never remove a competing file.
+            raise
+
+    def restore(self, source: str | Path, password: str) -> Path:
+        source = Path(source)
+        if not source.is_file() or source.samefile(self.path):
+            raise VaultError("Backup file not found or is the active vault")
+        safety_path = self.path.with_name(self.path.name + ".before-restore")
+        try:
+            with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                db.row_factory = sqlite3.Row
+                if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise VaultError("Backup integrity check failed")
+                rows = dict(db.execute("SELECT key, value FROM metadata"))
+                if rows.get("format_version") != b"1":
+                    raise VaultError("Unsupported vault format version")
+                key = bytes.fromhex(_decrypt(_derive_key(password, rows["salt"]), rows["wrapped_key"], b"vault-key-v1"))
+                if len(key) != 32:
+                    raise VaultError("Invalid vault key")
+                for row in db.execute("SELECT id, password FROM credentials"):
+                    _decrypt(key, row["password"], f"credential:{row['id']}".encode())
+                for row in db.execute("SELECT credential_id, password FROM password_history"):
+                    _decrypt(key, row["password"], f"history:{row['credential_id']}".encode())
+                if safety_path.exists():
+                    raise VaultError(f"Safety backup already exists: {safety_path}")
+                safety_path.touch(exist_ok=False)
+                with closing(sqlite3.connect(safety_path)) as safety_db:
+                    self._db.backup(safety_db)
+                db.backup(self._db)
+                self._key = key
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY, action TEXT NOT NULL, "
+                "credential_id INTEGER, occurred_at TEXT NOT NULL)"
+            )
+            with self._transaction():
+                self._audit("backup_restored")
+            return safety_path
+        except (sqlite3.Error, KeyError, ValueError, OSError) as exc:
+            raise VaultError("Backup restore failed. Any safety copy has been retained.") from exc
 
 
 def generate_password(length: int = 20, symbols: bool = True) -> str:

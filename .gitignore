@@ -10,6 +10,7 @@ dist/
 *.egg-info/
 *.vault
 *.vault-*
+*.before-restore
 *.db
 *.db-wal
 *.db-shm

@@ -159,6 +159,34 @@ class VaultTests(unittest.TestCase):
             with self.assertRaisesRegex(VaultError, "exactly one"):
                 run(args)
 
+    def test_backup_restore_and_audit(self):
+        backup = self.path.with_name("backup.vault")
+        with Vault.create(self.path, "admin", "master-password") as vault:
+            credential_id = vault.add("GitHub", "person@example.com", "original-password")
+            vault.backup(backup)
+            vault.update_password(credential_id, "new-password")
+            safety = vault.restore(backup, "master-password")
+            self.assertTrue(safety.is_file())
+            self.assertEqual(vault.get(credential_id)["password"], "original-password")
+            self.assertEqual(vault.audit_log(1)[0]["action"], "backup_restored")
+        with Vault.open(safety, "master-password") as vault:
+            self.assertEqual(vault.get(credential_id)["password"], "new-password")
+        self.assertNotIn(b"original-password", backup.read_bytes())
+
+    def test_restore_preserves_existing_safety_copy_and_rejects_wrong_password(self):
+        backup = self.path.with_name("backup.vault")
+        with Vault.create(self.path, "admin", "master-password") as vault:
+            vault.add("GitHub", "person@example.com", "original-password")
+            vault.backup(backup)
+            safety = self.path.with_name(self.path.name + ".before-restore")
+            safety.write_bytes(b"existing safety copy")
+            with self.assertRaises(VaultError):
+                vault.restore(backup, "wrong-password")
+            with self.assertRaises(VaultError):
+                vault.restore(backup, "master-password")
+            self.assertEqual(safety.read_bytes(), b"existing safety copy")
+            self.assertEqual(vault.get(1)["password"], "original-password")
+
 
 if __name__ == "__main__":
     unittest.main()
