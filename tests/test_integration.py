@@ -1,0 +1,134 @@
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from vaultcli.core import Vault, VaultError, _derive_key, _encrypt
+
+
+class IntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.path = self.root / "test.vault"
+
+    def cli(self, *args, secrets=()):
+        # Substitute hidden prompts only in the child process. All CLI parsing,
+        # storage and permission checks run normally.
+        script = ("import getpass; getpass.getpass = lambda prompt: input(); "
+                  "from vaultcli.cli import main; main()")
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+        return subprocess.run(
+            [sys.executable, "-c", script, "--vault", str(self.path), *args],
+            input="\n".join(secrets) + "\n", text=True, capture_output=True,
+            env=env, cwd=self.root, timeout=30,
+        )
+
+    def test_cli_roles_privacy_and_password_rotation(self):
+        self.assertEqual(self.cli("init", "--admin", "owner", secrets=["owner-pass", "owner-pass"]).returncode, 0)
+        result = self.cli("member", "add", "alice", "--role", "editor",
+                          secrets=["owner-pass", "alice-pass", "alice-pass"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.cli("member", "add", "bob", "--role", "viewer",
+                                  secrets=["owner-pass", "bob-pass", "bob-pass"]).returncode, 0)
+        result = self.cli("--member", "alice", "add", "Private", "alice", "--private",
+                          secrets=["alice-pass", "private-secret"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("private-secret", result.stdout + result.stderr)
+        result = self.cli("list", secrets=["owner-pass"])
+        self.assertNotIn("Private", result.stdout)
+        result = self.cli("--member", "bob", "delete", "1", secrets=["bob-pass"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("read-only", result.stderr)
+        result = self.cli("--member", "alice", "passwd", secrets=["alice-pass", "new-pass", "new-pass"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(self.cli("--member", "alice", "list", secrets=["alice-pass"]).returncode, 0)
+        result = self.cli("--member", "alice", "show", "1", "--reveal", secrets=["new-pass"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("private-secret", result.stdout)
+
+    def test_invalid_restore_leaves_active_vault_untouched(self):
+        backup = self.root / "backup.vault"
+        with Vault.create(self.path, "owner", "owner-pass") as vault:
+            ident = vault.add("GitHub", "user", "original")
+            vault.backup(backup)
+            vault.update_password(ident, "current")
+            with sqlite3.connect(backup) as db:
+                db.execute("UPDATE credentials SET password = ? WHERE id = ?", (b"bad", ident))
+            with self.assertRaises(VaultError):
+                vault.restore(backup, "owner-pass")
+            self.assertEqual(vault.get(ident)["password"], "current")
+            self.assertFalse(self.path.with_name(self.path.name + ".before-restore").exists())
+
+    def test_invalid_private_key_backup_does_not_replace_active(self):
+        backup = self.root / "backup.vault"
+        with Vault.create(self.path, "owner", "owner-pass") as vault:
+            ident = vault.add("Private", "user", "private", private=True)
+            vault.backup(backup)
+            with sqlite3.connect(backup) as db:
+                db.execute("DELETE FROM private_keys WHERE name = 'owner'")
+            with self.assertRaises(VaultError):
+                vault.restore(backup, "owner-pass")
+            self.assertEqual(vault.get(ident)["password"], "private")
+            self.assertFalse(self.path.with_name(self.path.name + ".before-restore").exists())
+
+    def legacy_vault(self, break_upgrade=False):
+        salt = b"s" * 16
+        key = b"k" * 32
+        wrapped = _encrypt(_derive_key("owner-pass", salt), key.hex(), b"vault-key-v1")
+        with sqlite3.connect(self.path) as db:
+            db.executescript("""
+                CREATE TABLE metadata (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+                CREATE TABLE credentials (id INTEGER PRIMARY KEY, service TEXT NOT NULL COLLATE NOCASE,
+                  username TEXT NOT NULL, password BLOB, website TEXT NOT NULL DEFAULT '',
+                  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(service, username));
+                CREATE TABLE password_history (id INTEGER PRIMARY KEY, credential_id INTEGER NOT NULL
+                  REFERENCES credentials(id) ON DELETE CASCADE, password BLOB NOT NULL, replaced_at TEXT NOT NULL);
+                CREATE TABLE audit_log (id INTEGER PRIMARY KEY, action TEXT NOT NULL, credential_id INTEGER,
+                  occurred_at TEXT NOT NULL);
+                CREATE TABLE members (name TEXT PRIMARY KEY COLLATE NOCASE, salt BLOB NOT NULL, wrapped_key BLOB NOT NULL);
+            """)
+            db.executemany("INSERT INTO metadata VALUES (?, ?)", {
+                "format_version": b"1", "admin": b"owner", "salt": salt,
+                "wrapped_key": wrapped, "history_limit": b"10",
+            }.items())
+            db.execute("INSERT INTO credentials VALUES (1, 'GitHub', 'user', ?, '', 'then', 'now')",
+                       (_encrypt(key, "current", b"credential:1"),))
+            db.execute("INSERT INTO password_history VALUES (1, 1, ?, 'then')",
+                       (_encrypt(key, "old", b"history:1"),))
+            if break_upgrade:
+                db.execute("CREATE TABLE private_keys (unexpected TEXT)")
+            member_salt = b"m" * 16
+            db.execute("INSERT INTO members VALUES (?, ?, ?)",
+                       ("alice", member_salt, _encrypt(_derive_key("alice-pass", member_salt),
+                                                       key.hex(), b"member-key-v1:alice")))
+
+    def test_legacy_member_upgrade_preserves_history(self):
+        self.legacy_vault()
+        with Vault.open(self.path, "alice-pass", "alice") as alice:
+            self.assertEqual(alice.role, "editor")
+            self.assertEqual(alice.get(1)["password"], "current")
+            self.assertEqual(alice.history(1)[0]["password"], "old")
+            alice.add("Private", "alice", "secret", private=True)
+        with Vault.open(self.path, "owner-pass") as owner:
+            self.assertEqual(len(owner.list()), 1)
+            owner.delete(1)
+            self.assertEqual(owner._db.execute("SELECT COUNT(*) FROM password_history").fetchone()[0], 0)
+
+    def test_failed_migration_rolls_back(self):
+        self.legacy_vault(break_upgrade=True)
+        with self.assertRaises(VaultError):
+            Vault.open(self.path, "owner-pass")
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT value FROM metadata WHERE key = 'format_version'").fetchone()[0], b"1")
+            self.assertNotIn("role", [r[1] for r in db.execute("PRAGMA table_info(members)")])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM password_history").fetchone()[0], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

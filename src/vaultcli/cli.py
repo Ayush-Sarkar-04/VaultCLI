@@ -3,17 +3,28 @@ from __future__ import annotations
 import argparse
 import getpass
 import shlex
+import sqlite3
 import sys
+import warnings
 from pathlib import Path
 
 from .clipboard import copy_with_clear
 from .core import Vault, VaultError, generate_password
 
 
+def _secret(prompt: str) -> str:
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            return getpass.getpass(prompt)
+    except getpass.GetPassWarning as exc:
+        raise VaultError("A terminal with hidden password input is required") from exc
+
+
 def _password(confirm: bool = False, prompt: str = "Master password: ") -> str:
-    value = getpass.getpass(prompt)
+    value = _secret(prompt)
     confirmation = "Confirm member password: " if prompt == "New member password: " else "Confirm master password: "
-    if confirm and value != getpass.getpass(confirmation):
+    if confirm and value != _secret(confirmation):
         raise VaultError("Passwords do not match")
     return value
 
@@ -135,6 +146,7 @@ def _shell(vault: Vault) -> None:
                 print(f"Scope:    {'Private' if item['owner'] else 'Shared'}")
                 print(f"Password: {item['password'] if reveal else '********'}")
             elif command == "add" and len(values) >= 2:
+                vault._require_write()
                 if any(value != "--private" for value in values[2:]):
                     raise VaultError("Usage: add SERVICE USERNAME [--private]")
                 credential_id = vault.add(values[0], values[1], _password(prompt="Credential password: "),
@@ -142,6 +154,7 @@ def _shell(vault: Vault) -> None:
                 print(f"Added credential {credential_id}")
                 _warn_health(vault, credential_id)
             elif command == "edit" and values:
+                vault._require_write()
                 vault.update_password(int(values[0]), _password(prompt="New credential password: "))
                 print("Password updated; previous password archived")
                 _warn_health(vault, int(values[0]))
@@ -177,6 +190,11 @@ def _shell(vault: Vault) -> None:
                 print("Unknown or incomplete command. Type 'help'.")
         except (VaultError, RuntimeError, ValueError) as exc:
             print(f"Error: {exc}")
+        except (sqlite3.Error, OSError):
+            print("Error: Vault storage operation failed. Check file permissions and integrity.")
+        except (EOFError, KeyboardInterrupt):
+            print("\nVault locked")
+            return
 
 
 def _print_audit(vault: Vault, limit: int) -> None:
@@ -185,8 +203,8 @@ def _print_audit(vault: Vault, limit: int) -> None:
 
 
 def _new_login_password() -> str:
-    value = getpass.getpass("New login password: ")
-    if value != getpass.getpass("Confirm new login password: "):
+    value = _secret("New login password: ")
+    if value != _secret("Confirm new login password: "):
         raise VaultError("Passwords do not match")
     return value
 
@@ -204,7 +222,11 @@ def _print_health(vault: Vault, credential_id: int | None = None) -> None:
 
 
 def _warn_health(vault: Vault, credential_id: int) -> None:
-    row = next(row for row in vault.health() if row["id"] == credential_id)
+    try:
+        row = next(row for row in vault.health() if row["id"] == credential_id)
+    except (VaultError, sqlite3.Error, StopIteration):
+        print("Warning: Credential saved, but the health check could not be completed.")
+        return
     if row["weak"]:
         print("Warning: password may be weak")
     if row["reused"]:
@@ -232,13 +254,15 @@ def run(args: argparse.Namespace) -> None:
             print(generate_password(args.length, not args.no_symbols))
         return
 
-    with Vault.open(args.vault, _password(), args.member) as vault:
+    prompt = "Member password: " if args.member else "Master password: "
+    with Vault.open(args.vault, _password(prompt=prompt), args.member) as vault:
         if args.command == "shell":
             _shell(vault)
         elif args.command == "passwd":
             vault.change_login_password(_new_login_password())
             print("Login password changed")
         elif args.command == "add":
+            vault._require_write()
             password = generate_password() if args.generate else _password(prompt="Credential password: ")
             credential_id = vault.add(args.service, args.username, password, args.website, args.private)
             print(f"Added credential {credential_id}")
@@ -265,6 +289,7 @@ def run(args: argparse.Namespace) -> None:
             print(f"Scope:    {'Private' if item['owner'] else 'Shared'}")
             print(f"Password: {item['password'] if args.reveal else '********'}")
         elif args.command == "edit-password":
+            vault._require_write()
             new = generate_password() if args.generate else _password(prompt="New credential password: ")
             vault.update_password(args.id, new)
             print("Password updated; previous password archived")
@@ -318,5 +343,11 @@ def main() -> None:
         run(_parser().parse_args())
     except (VaultError, RuntimeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
+    except (sqlite3.Error, OSError):
+        print("Error: Vault storage operation failed. Check file permissions and integrity.", file=sys.stderr)
+        raise SystemExit(1) from None
+    except (EOFError, KeyboardInterrupt):
+        print("\nCancelled.", file=sys.stderr)
         raise SystemExit(1) from None
 

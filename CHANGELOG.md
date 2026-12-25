@@ -1,0 +1,12 @@
+# Changelog
+
+## 1.0.0
+
+- Complete the offline CLI feature scope with member roles and private/shared credentials.
+- Validate restore snapshots before replacement and retain a safety copy.
+- Harden vault creation, hidden password prompts and storage error handling.
+- Add CLI integration, migration rollback and failed-restore tests.
+- Run tests on Windows and Linux with Python 3.10 and 3.12.
+- Document migration, manual transfer and security limitations.
+
+Existing vaults upgrade on successful unlock. Back up the original file first. Older versions cannot open the upgraded format.

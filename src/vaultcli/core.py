@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import secrets
 import sqlite3
 import string
@@ -24,6 +25,8 @@ def _now() -> str:
 def _derive_key(password: str, salt: bytes) -> bytes:
     if not password:
         raise VaultError("Master password cannot be empty")
+    if not isinstance(salt, bytes) or len(salt) != 16:
+        raise VaultError("Invalid password salt")
     return Argon2id(salt=salt, length=32, iterations=3, lanes=4, memory_cost=64 * 1024).derive(
         password.encode("utf-8")
     )
@@ -37,7 +40,7 @@ def _encrypt(key: bytes, plaintext: str, aad: bytes) -> bytes:
 def _decrypt(key: bytes, payload: bytes, aad: bytes) -> str:
     try:
         return AESGCM(key).decrypt(payload[:12], payload[12:], aad).decode("utf-8")
-    except (InvalidTag, UnicodeDecodeError, ValueError) as exc:
+    except (InvalidTag, UnicodeDecodeError, ValueError, TypeError) as exc:
         raise VaultError("Vault data is corrupted or authentication failed") from exc
 
 
@@ -58,15 +61,20 @@ class Vault:
     @classmethod
     def create(cls, path: str | Path, admin: str, password: str, history_limit: int = 10) -> Vault:
         path = Path(path)
-        if path.exists():
-            raise VaultError(f"Vault already exists: {path}")
         if not admin.strip():
             raise VaultError("Admin username cannot be empty")
         if history_limit < 0:
             raise VaultError("History limit cannot be negative")
 
-        db = sqlite3.connect(path)
+        if not password:
+            raise VaultError("Master password cannot be empty")
         try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError as exc:
+            raise VaultError(f"Vault already exists: {path}") from exc
+        os.close(fd)
+        try:
+            db = sqlite3.connect(path)
             db.execute("PRAGMA journal_mode = DELETE")
             db.executescript(
                 """
@@ -114,7 +122,8 @@ class Vault:
             private_key = cls._private_key_for(db, admin.strip(), wrapping_key)
             return cls(path, vault_key, db, admin.strip(), "admin", private_key)
         except Exception:
-            db.close()
+            if "db" in locals():
+                db.close()
             path.unlink(missing_ok=True)
             raise
 
@@ -128,7 +137,11 @@ class Vault:
             rows = dict(db.execute("SELECT key, value FROM metadata"))
             if rows.get("format_version") not in (b"1", b"2"):
                 raise VaultError("Unsupported vault format version")
+            if not isinstance(rows.get("admin"), bytes) or not isinstance(rows.get("wrapped_key"), bytes):
+                raise VaultError("Invalid vault metadata")
             admin_name = rows["admin"].decode()
+            if not admin_name.strip() or int(rows["history_limit"]) < 0:
+                raise VaultError("Invalid vault metadata")
             is_admin = member is None or member.casefold() == admin_name.casefold()
             if is_admin:
                 salt, wrapped, aad = rows["salt"], rows["wrapped_key"], b"vault-key-v1"
@@ -156,7 +169,7 @@ class Vault:
                 raise VaultError("Invalid member role")
             private_key = cls._private_key_for(db, name, wrapping_key)
             return cls(path, key, db, name, role, private_key)
-        except (sqlite3.Error, KeyError, ValueError, VaultError) as exc:
+        except (sqlite3.Error, KeyError, TypeError, ValueError, VaultError) as exc:
             try:
                 db.close()
             except UnboundLocalError:
@@ -513,7 +526,7 @@ class Vault:
             raise VaultError(f"Backup already exists: {destination}")
         destination.parent.mkdir(parents=True, exist_ok=True)
         try:
-            destination.touch(exist_ok=False)
+            destination.touch(mode=0o600, exist_ok=False)
             with closing(sqlite3.connect(destination)) as backup_db:
                 self._db.backup(backup_db)
             with closing(sqlite3.connect(destination)) as check_db:
@@ -533,61 +546,68 @@ class Vault:
             raise VaultError("Backup file not found or is the active vault")
         safety_path = self.path.with_name(self.path.name + ".before-restore")
         try:
-            with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-                db.row_factory = sqlite3.Row
-                if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                    raise VaultError("Backup integrity check failed")
-                rows = dict(db.execute("SELECT key, value FROM metadata"))
-                version = rows.get("format_version")
-                if version not in (b"1", b"2"):
-                    raise VaultError("Unsupported vault format version")
-                wrapping_key = _derive_key(password, rows["salt"])
-                key = bytes.fromhex(_decrypt(wrapping_key, rows["wrapped_key"], b"vault-key-v1"))
-                if len(key) != 32:
-                    raise VaultError("Invalid vault key")
-                owner_filter = " WHERE owner IS NULL" if version == b"2" else ""
-                for row in db.execute("SELECT id, password FROM credentials" + owner_filter):
-                    _decrypt(key, row["password"], f"credential:{row['id']}".encode())
-                history_filter = (" JOIN credentials c ON c.id = h.credential_id WHERE c.owner IS NULL"
-                                  if version == b"2" else "")
-                for row in db.execute("SELECT h.credential_id, h.password FROM password_history h" + history_filter):
-                    _decrypt(key, row["password"], f"history:{row['credential_id']}".encode())
-                admin_name = rows["admin"].decode()
-                if version == b"2":
-                    private_row = db.execute("SELECT wrapped_key FROM private_keys WHERE name = ?", (admin_name,)).fetchone()
-                    if private_row:
-                        private_key = bytes.fromhex(_decrypt(wrapping_key, private_row[0], ("private-key-v2:" + admin_name).encode()))
-                        if len(private_key) != 32:
-                            raise VaultError("Invalid administrator private key")
-                        for row in db.execute("SELECT id, password FROM credentials WHERE owner = ?", (admin_name,)):
-                            _decrypt(private_key, row["password"], f"credential:{row['id']}".encode())
-                        for row in db.execute("SELECT h.credential_id, h.password FROM password_history h JOIN credentials c "
-                                              "ON c.id = h.credential_id WHERE c.owner = ?", (admin_name,)):
-                            _decrypt(private_key, row["password"], f"history:{row['credential_id']}".encode())
-                if safety_path.exists():
-                    raise VaultError(f"Safety backup already exists: {safety_path}")
-                safety_path.touch(exist_ok=False)
-                with closing(sqlite3.connect(safety_path)) as safety_db:
-                    self._db.backup(safety_db)
-                db.backup(self._db)
-                self._key = key
-            self._db.execute("CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY, action TEXT NOT NULL, "
-                             "credential_id INTEGER, occurred_at TEXT NOT NULL)")
-            self._db.commit()
-            self._upgrade(self._db)
-            self._private_key = self._private_key_for(self._db, admin_name, wrapping_key)
-            self.member = admin_name
-            self.role = "admin"
-            self.is_admin = True
-            self._session_wrap = self._db.execute("SELECT wrapped_key FROM private_keys WHERE name = ?", (admin_name,)).fetchone()[0]
-            self._db.execute(
-                "CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY, action TEXT NOT NULL, "
-                "credential_id INTEGER, occurred_at TEXT NOT NULL)"
-            )
-            with self._transaction():
-                self._audit("backup_restored")
+            # Validate a consistent snapshot before touching the active vault.
+            with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as source_db:
+                with closing(sqlite3.connect(":memory:")) as snapshot:
+                    source_db.backup(snapshot)
+                    snapshot.row_factory = sqlite3.Row
+                    if snapshot.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                        raise VaultError("Backup integrity check failed")
+                    if snapshot.execute("PRAGMA foreign_key_check").fetchone():
+                        raise VaultError("Backup contains broken references")
+                    rows = dict(snapshot.execute("SELECT key, value FROM metadata"))
+                    if rows.get("format_version") not in (b"1", b"2"):
+                        raise VaultError("Unsupported vault format version")
+                    wrapping_key = _derive_key(password, rows["salt"])
+                    key = bytes.fromhex(_decrypt(wrapping_key, rows["wrapped_key"], b"vault-key-v1"))
+                    if len(key) != 32 or int(rows["history_limit"]) < 0:
+                        raise VaultError("Invalid backup metadata")
+                    admin_name = rows["admin"].decode()
+                    if not admin_name.strip():
+                        raise VaultError("Invalid backup administrator")
+                    snapshot.execute("CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY, action TEXT NOT NULL, "
+                                     "credential_id INTEGER, occurred_at TEXT NOT NULL)")
+                    snapshot.commit()
+                    self._upgrade(snapshot)
+                    private_key = self._private_key_for(snapshot, admin_name, wrapping_key)
+                    members = {admin_name}
+                    for member in snapshot.execute("SELECT name, salt, wrapped_key, role FROM members"):
+                        if (not member["name"] or member["name"] in members or member["role"] not in ("admin", "editor", "viewer")
+                                or len(member["salt"]) != 16 or len(member["wrapped_key"]) != 92):
+                            raise VaultError("Invalid backup member data")
+                        members.add(member["name"])
+                    private_owners = {r[0] for r in snapshot.execute("SELECT name FROM private_keys")}
+                    for entry in snapshot.execute("SELECT id, owner, password FROM credentials"):
+                        owner = entry["owner"]
+                        if owner is not None and (owner not in members or owner not in private_owners):
+                            raise VaultError("Backup is missing a private key")
+                        if not isinstance(entry["password"], bytes) or len(entry["password"]) < 28:
+                            raise VaultError("Invalid backup credential")
+                        if owner in (None, admin_name):
+                            entry_key = key if owner is None else private_key
+                            _decrypt(entry_key, entry["password"], f"credential:{entry['id']}".encode())
+                    for item in snapshot.execute("SELECT h.credential_id, h.password, c.id, c.owner FROM password_history h "
+                                                 "LEFT JOIN credentials c ON c.id = h.credential_id"):
+                        if item["id"] is None or not isinstance(item["password"], bytes) or len(item["password"]) < 28:
+                            raise VaultError("Invalid backup history")
+                        if item["owner"] in (None, admin_name):
+                            entry_key = key if item["owner"] is None else private_key
+                            _decrypt(entry_key, item["password"], f"history:{item['credential_id']}".encode())
+                    snapshot.execute("INSERT INTO audit_log(action, credential_id, occurred_at, owner) VALUES (?, NULL, ?, NULL)",
+                                     ("backup_restored", _now()))
+                    snapshot.commit()
+                    session_wrap = snapshot.execute("SELECT wrapped_key FROM private_keys WHERE name = ?", (admin_name,)).fetchone()[0]
+                    try:
+                        safety_path.touch(mode=0o600, exist_ok=False)
+                    except FileExistsError as exc:
+                        raise VaultError(f"Safety backup already exists: {safety_path}") from exc
+                    with closing(sqlite3.connect(safety_path)) as safety_db:
+                        self._db.backup(safety_db)
+                    snapshot.backup(self._db)
+            self._key, self._private_key, self._session_wrap = key, private_key, session_wrap
+            self.member, self.role, self.is_admin = admin_name, "admin", True
             return safety_path
-        except (sqlite3.Error, KeyError, ValueError, OSError) as exc:
+        except (sqlite3.Error, KeyError, TypeError, ValueError, OSError) as exc:
             raise VaultError("Backup restore failed. Any safety copy has been retained.") from exc
 
 

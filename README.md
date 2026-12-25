@@ -1,12 +1,12 @@
 # VaultCLI
 
-VaultCLI is a Python command-line password manager. It stores credentials locally in a SQLite vault, encrypts passwords, and keeps a configurable history when a password changes.
+VaultCLI is a portable Python password manager for families and small teams. It stores encrypted passwords and their history in a local SQLite file, with individual member logins, private entries and shared entries.
 
-Version 0.7.0 adds admin, editor and viewer roles, plus private and shared credentials. Each member uses an individual password.
+**Portfolio software.** VaultCLI has not undergone an independent security audit. Read [SECURITY.md](SECURITY.md) before use and avoid critical production credentials.
 
-## Installation
+## Install
 
-Requires Python 3.10 or newer.
+Requires Python 3.10 or newer. On Windows, run the following from the project directory.
 
 ```powershell
 py -m venv .venv
@@ -14,78 +14,75 @@ py -m venv .venv
 python -m pip install -e .
 ```
 
-On macOS or Linux, activate the environment with `source .venv/bin/activate`.
+On macOS or Linux, use `python3 -m venv .venv` and `source .venv/bin/activate`, then install with `python -m pip install -e .`.
 
-## Getting started
+## Quick start
 
 ```powershell
-vault --vault family.vault init --admin ayush
+vault --vault family.vault init --admin ayush --history-limit 10
 vault --vault family.vault add Instagram ayush@example.com
 vault --vault family.vault list
 vault --vault family.vault show 1
 ```
 
-The CLI prompts for passwords without displaying them. Commands without `--member` unlock as the administrator.
+Enter passwords at the hidden prompts. Commands without `--member` unlock as the vault owner. Use dummy credentials while evaluating the project.
 
-## Commands
-
-| Task | Example |
-| --- | --- |
-| Generate passwords | `vault generate --length 24 --count 3` |
-| Generate a password while adding | `vault --vault family.vault add GitHub ayush@example.com --generate` |
-| Find an entry | `vault --vault family.vault show Instagram` |
-| Reveal a password | `vault --vault family.vault show 1 --reveal` |
-| Change a password | `vault --vault family.vault edit-password 1` |
-| View history | `vault --vault family.vault history 1` |
-| Copy a password | `vault --vault family.vault copy 1 --timeout 30` |
-| Delete an entry and its history | `vault --vault family.vault delete 1` |
-| Check password health | `vault --vault family.vault health` |
-| Check one entry | `vault --vault family.vault health 1` |
-| Add a private entry | `vault --vault family.vault add Personal ayush@example.com --private` |
-| Move an entry | `vault --vault family.vault scope 1 private` |
-
-Health checks flag short passwords, low character variety, a small set of common patterns, and reuse across current credentials. They also warn after adding or changing a password. These local heuristics cannot guarantee strength and do not check breach databases.
-
-## Member logins
+## Members and sharing
 
 ```powershell
 vault --vault family.vault member add alice --role editor
 vault --vault family.vault member add bob --role viewer
 vault --vault family.vault member list
-vault --vault family.vault --member alice shell
 vault --vault family.vault --member alice passwd
-vault --vault family.vault member role bob editor
-vault --vault family.vault member remove alice
+vault --vault family.vault --member alice add Personal alice@example.com --private
+vault --vault family.vault --member alice list
 ```
 
-An administrator sets each member's initial password when adding them. Each member should run `passwd` with `--member NAME` to set a password only they know before adding private entries. This also rotates their private key. Previously copied vaults retain their old contents.
+The administrator sets an initial password for each member. Members should change it with `passwd` before saving private entries. A password change rotates that member's private key and re-encrypts their private entries and history.
 
-Editors can create, change and delete shared entries and their own private entries. Viewers can read shared entries and their own private entries. Administrators can also manage members, change roles and restore backups. Other members' private entries are unavailable through the CLI, including to administrators.
+| Role | Shared entries | Own private entries | Member management and restore |
+| --- | --- | --- | --- |
+| Admin | Read and write | Read and write | Yes |
+| Editor | Read and write | Read and write | No |
+| Viewer | Read | Read | No |
 
-Entries are shared by default. Use `--private` when adding a personal entry. Use `scope ID shared` to share your private entry, including its history, or `scope ID private` to make a shared entry private to you. Making a previously shared entry private cannot erase copies others already have.
+Private entries are unavailable to other members through the CLI, including administrators. Entries are shared by default. Roles can be changed with `member role NAME ROLE`. A member must remove or share their private entries before an administrator can remove the account. A viewer needs temporary editor access to make those changes.
 
-Existing v0.3.0 and v0.5.0 vaults upgrade on successful unlock. Existing entries remain shared and existing members become editors. Back up the vault file securely before upgrading. Older versions cannot open the upgraded format.
+Move an entry and its history with `scope ID private` or `scope ID shared`. Making an entry private cannot erase copies previously seen by other members.
 
-Members with private entries must remove or share those entries before an administrator can remove their account. A viewer must be promoted temporarily to change their entries. Roles are enforced by the application and are not tamper-resistant against someone with write access to the vault file. See [SECURITY.md](SECURITY.md).
+## Daily commands
 
-Set the history limit when creating a vault with `init --admin ayush --history-limit 10`. Use `history 1 --reveal` to display old passwords. A service name must identify exactly one entry.
+| Task | Example |
+| --- | --- |
+| Generate passwords | `vault generate --length 24 --count 3` |
+| Add with a generated password | `vault --vault family.vault add GitHub ayush@example.com --generate` |
+| Find an entry | `vault --vault family.vault show Instagram` |
+| Reveal a password | `vault --vault family.vault show 1 --reveal` |
+| Change a credential password | `vault --vault family.vault edit-password 1` |
+| View masked history | `vault --vault family.vault history 1` |
+| Reveal history | `vault --vault family.vault history 1 --reveal` |
+| Copy to clipboard | `vault --vault family.vault copy 1 --timeout 30` |
+| Check strength and reuse | `vault --vault family.vault health` |
+| Delete an entry and history | `vault --vault family.vault delete 1` |
+
+A service name must identify exactly one visible entry. Use a numeric ID when names are ambiguous. Health checks use local heuristics and compare visible current passwords. They do not check breach databases.
 
 ## Interactive shell
 
-Unlock once for several commands:
+Unlock once with `vault --vault family.vault shell` or `vault --vault family.vault --member alice shell`. Type commands at the `vault>` prompt.
 
 ```text
-vault --vault family.vault shell
-vault> list
-vault> show Instagram
-vault> edit 1
-vault> history 1
-vault> lock
+list
+show Instagram
+edit 1
+history 1
+health
+lock
 ```
 
-Type only the command after the `vault>` prompt. Type `help` for available commands.
+Type `help` for shell commands. Revealed passwords can remain in terminal scrollback. Clipboard clearing is best effort.
 
-## Audit and backup
+## Backup, restore and migration
 
 ```powershell
 vault --vault family.vault audit --limit 20
@@ -93,18 +90,20 @@ vault --vault family.vault backup family-backup.vault
 vault --vault family.vault restore family-backup.vault
 ```
 
-Restore requires an administrator and the backup's owner master password. It checks database integrity and validates shared passwords and the owner's private entries before saving the previous vault as `family.vault.before-restore`. Other members' private entries require their own passwords to verify. An existing safety copy prevents another restore until you move it to a secure location. Backups retain encrypted passwords and readable metadata.
+Restore requires an admin and the backup owner's master password. It validates a snapshot before replacing the active vault and saves the old vault as `family.vault.before-restore`. Move an existing safety copy to a secure location before restoring again. Other members' private passwords cannot be verified without their passwords.
 
-## Testing
+Vaults from v0.3 and v0.5 upgrade on successful unlock. Existing entries remain shared and existing members become editors. Securely copy the original vault before upgrading. Older versions cannot open the upgraded format.
+
+For multiple devices, transfer the vault file manually using a trusted channel. Keep one authoritative copy and avoid concurrent edits. VaultCLI does not sync or merge files.
+
+## Development and testing
 
 ```powershell
 python -m unittest discover -s tests -v
 ```
 
-GitHub Actions runs the test suite on pushes and pull requests.
+The suite covers CLI flows, permissions, private keys, migration, backup and restore, password history and corruption handling. GitHub Actions runs it on Windows and Linux with Python 3.10 and 3.12.
 
-## Project status
+## Release scope
 
-Implemented features include password encryption, credential management, password history, generation, clipboard copying, an interactive shell, audit logging, backup and restore, health checks, member logins, roles, and private and shared entries.
-
-Planned work includes security hardening, integration tests and release polish. The current vault has no synchronization or merge support. See [SECURITY.md](SECURITY.md) for limitations before using it.
+Version 1.0 completes the planned offline CLI scope. It includes password history, generation, health checks, clipboard copying, audit logs, backup and restore, member roles, and private and shared entries. Security limitations and the trust model are in [SECURITY.md](SECURITY.md).
