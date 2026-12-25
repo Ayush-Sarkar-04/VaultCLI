@@ -82,6 +82,18 @@ lock
 
 Type `help` for shell commands. Revealed passwords can remain in terminal scrollback. Clipboard clearing is best effort.
 
+Credential lists, health reports, member lists and audit logs use aligned plain-text tables. For example
+
+```text
+ID  SERVICE  USERNAME          WEBSITE  UPDATED                    SCOPE
+--  -------  ----------------  -------  -------------------------  -------
+1   GitHub   ayush@example.com -        2026-12-25T19:50:11+00:00  Shared
+```
+
+The output works in standard terminals without additional UI dependencies.
+Long table values are shortened for display. Use `show ID` for the full entry.
+Control characters are escaped in displayed values. Clipboard copies retain the original password.
+
 ## Backup, restore and migration
 
 ```powershell

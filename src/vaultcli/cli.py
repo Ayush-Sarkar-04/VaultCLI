@@ -5,6 +5,7 @@ import getpass
 import shlex
 import sqlite3
 import sys
+import unicodedata
 import warnings
 from pathlib import Path
 
@@ -37,6 +38,82 @@ def _resolve_id(vault: Vault, identifier: str) -> int:
         if len(matches) != 1:
             raise VaultError("Service name must match exactly one entry; use its numeric ID instead")
         return matches[0]["id"]
+
+
+def _terminal_text(value: object) -> str:
+    # Escape control and formatting characters supplied by vault entries.
+    return "".join(
+        ascii(char)[1:-1] if unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} else char
+        for char in str(value)
+    )
+
+
+def _display_width(value: str) -> int:
+    return sum(0 if unicodedata.combining(char) else
+               2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1 for char in value)
+
+
+def _shorten(value: str, width: int) -> str:
+    if _display_width(value) <= width:
+        return value
+    result = ""
+    for char in value:
+        if _display_width(result + char) > width - 3:
+            break
+        result += char
+    return result + "..."
+
+
+def _table(headers: tuple[str, ...], rows, empty: str) -> None:
+    rows = [tuple(_shorten(_terminal_text(value), 48) for value in row) for row in rows]
+    if not rows:
+        print(empty)
+        return
+    widths = [max(_display_width(header), *(_display_width(row[i]) for row in rows))
+              for i, header in enumerate(headers)]
+
+    def padded_row(row):
+        return "  ".join(value + " " * (width - _display_width(value))
+                         for value, width in zip(row, widths)).rstrip()
+
+    print(padded_row(headers))
+    print("  ".join("-" * width for width in widths))
+    for row in rows:
+        print(padded_row(row))
+
+
+def _show_credential(vault: Vault, identifier: str, reveal: bool) -> None:
+    item = vault.get(_resolve_id(vault, identifier))
+    print(f"Service:  {_terminal_text(item['service'])}")
+    print(f"Username: {_terminal_text(item['username'])}")
+    print(f"Website:  {_terminal_text(item['website'])}")
+    print(f"Scope:    {'Private' if item['owner'] else 'Shared'}")
+    print(f"Password: {_terminal_text(item['password']) if reveal else '********'}")
+
+
+def _list_credentials(vault: Vault, query: str = "") -> None:
+    _table(
+        ("ID", "SERVICE", "USERNAME", "WEBSITE", "UPDATED", "SCOPE"),
+        ((row["id"], row["service"], row["username"], row["website"] or "-",
+          row["updated_at"], "Private" if row["owner"] else "Shared") for row in vault.list(query)),
+        "No matching credentials." if query else "No credentials yet. Use 'add' to create one.",
+    )
+
+
+def _show_shell_help() -> None:
+    print("""Vault commands
+
+  Browse    list [query]             show ID|SERVICE [--reveal]
+            history ID [--reveal]    health [ID]
+  Edit      add SERVICE USERNAME [--private]
+            edit ID                  delete ID
+            scope ID private|shared  passwd
+  Tools     copy ID [timeout]        generate [length]
+            audit [limit]            backup PATH
+            restore PATH
+  Session   help                     lock
+
+Use quotes for names containing spaces. Passwords stay hidden unless revealed.""")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -108,6 +185,34 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _validate_shell_args(command: str, values: list[str]) -> None:
+    # Validate before executing commands that change the vault.
+    usage = {
+        "help": (0, 0, "help"), "lock": (0, 0, "lock"),
+        "exit": (0, 0, "exit"), "quit": (0, 0, "quit"),
+        "show": (1, 2, "show ID|SERVICE [--reveal]"),
+        "add": (2, 3, "add SERVICE USERNAME [--private]"),
+        "edit": (1, 1, "edit ID"), "delete": (1, 1, "delete ID"),
+        "scope": (2, 2, "scope ID private|shared"),
+        "passwd": (0, 0, "passwd"), "audit": (0, 1, "audit [limit]"),
+        "health": (0, 1, "health [ID]"), "backup": (1, 1, "backup PATH"),
+        "restore": (1, 1, "restore PATH"), "history": (1, 2, "history ID [--reveal]"),
+        "copy": (1, 2, "copy ID [timeout]"), "generate": (0, 1, "generate [length]"),
+    }
+    if command not in usage:
+        return
+    minimum, maximum, syntax = usage[command]
+    valid = minimum <= len(values) <= maximum
+    if command in {"show", "history"} and len(values) == 2:
+        valid = valid and values[1] == "--reveal"
+    if command == "add" and len(values) == 3:
+        valid = valid and values[2] == "--private"
+    if command == "scope" and len(values) == 2:
+        valid = valid and values[1] in {"private", "shared"}
+    if not valid:
+        raise VaultError(f"Usage: {syntax}")
+
+
 def _shell(vault: Vault) -> None:
     print("Vault unlocked. Type 'help' for commands or 'lock' to finish.")
     while True:
@@ -121,33 +226,22 @@ def _shell(vault: Vault) -> None:
             print("\nVault locked")
             return
         except ValueError as exc:
-            print(f"Error: {exc}")
+            print(f"Error: {_terminal_text(exc)}")
             continue
         if not parts:
             continue
         command, *values = parts
         try:
+            _validate_shell_args(command, values)
             if command in {"lock", "exit", "quit"}:
                 print("Vault locked")
                 return
             if command == "help":
-                print("Commands: list [query], show ID|SERVICE [--reveal], add SERVICE USERNAME [--private], edit ID,")
-                print("          delete ID, history ID [--reveal], copy ID [timeout], audit, backup PATH, restore PATH")
-                print("          scope ID private|shared, health [ID], generate [length], passwd, lock")
+                _show_shell_help()
             elif command == "list":
-                rows = vault.list(" ".join(values))
-                print("ID  SERVICE  USERNAME  WEBSITE  UPDATED  SCOPE")
-                for row in rows:
-                    print(f"{row['id']}  {row['service']}  {row['username']}  {row['website']}  {row['updated_at']}  {'Private' if row['owner'] else 'Shared'}")
+                _list_credentials(vault, " ".join(values))
             elif command == "show" and values:
-                credential_id = _resolve_id(vault, values[0])
-                item = vault.get(credential_id)
-                reveal = "--reveal" in values[1:]
-                print(f"Service:  {item['service']}")
-                print(f"Username: {item['username']}")
-                print(f"Website:  {item['website']}")
-                print(f"Scope:    {'Private' if item['owner'] else 'Shared'}")
-                print(f"Password: {item['password'] if reveal else '********'}")
+                _show_credential(vault, values[0], "--reveal" in values[1:])
             elif command == "add" and len(values) >= 2:
                 vault._require_write()
                 if any(value != "--private" for value in values[2:]):
@@ -175,14 +269,14 @@ def _shell(vault: Vault) -> None:
             elif command == "health":
                 _print_health(vault, int(values[0]) if values else None)
             elif command == "backup" and values:
-                print(f"Encrypted backup created: {vault.backup(values[0])}")
+                print(f"Encrypted backup created: {_terminal_text(vault.backup(values[0]))}")
             elif command == "restore" and values:
                 _restore(vault, values[0])
             elif command == "history" and values:
                 reveal = "--reveal" in values[1:]
                 for version, item in enumerate(vault.history(int(values[0])), 1):
-                    password = item["password"] if reveal else "********"
-                    print(f"{version}: {password}  replaced {item['replaced_at']}")
+                    password = _terminal_text(item["password"]) if reveal else "********"
+                    print(f"{version}: {password}  replaced {_terminal_text(item['replaced_at'])}")
             elif command == "copy" and values:
                 timeout = int(values[1]) if len(values) > 1 else 30
                 copy_with_clear(str(vault.get(int(values[0]))["password"]), timeout)
@@ -192,7 +286,7 @@ def _shell(vault: Vault) -> None:
             else:
                 print("Unknown or incomplete command. Type 'help'.")
         except (VaultError, RuntimeError, ValueError) as exc:
-            print(f"Error: {exc}")
+            print(f"Error: {_terminal_text(exc)}")
         except (sqlite3.Error, OSError):
             print("Error: Vault storage operation failed. Check file permissions and integrity.")
         except (EOFError, KeyboardInterrupt):
@@ -201,8 +295,9 @@ def _shell(vault: Vault) -> None:
 
 
 def _print_audit(vault: Vault, limit: int) -> None:
-    for row in vault.audit_log(limit):
-        print(f"{row['occurred_at']}  {row['action']}  credential={row['credential_id'] or '-'}")
+    _table(("TIME", "ACTION", "CREDENTIAL"),
+           ((row["occurred_at"], row["action"], row["credential_id"] or "-") for row in vault.audit_log(limit)),
+           "No audit events yet.")
 
 
 def _new_login_password() -> str:
@@ -218,10 +313,10 @@ def _print_health(vault: Vault, credential_id: int | None = None) -> None:
         rows = [row for row in rows if row["id"] == credential_id]
         if not rows:
             raise VaultError(f"Credential {credential_id} not found")
-    print("ID  SERVICE  HEALTH")
-    for row in rows:
-        flags = [label for key, label in (("weak", "Weak"), ("reused", "Reused")) if row[key]]
-        print(f"{row['id']}  {row['service']}  {', '.join(flags) or 'No warnings'}")
+    _table(("ID", "SERVICE", "HEALTH"),
+           ((row["id"], row["service"],
+             ", ".join(label for key, label in (("weak", "Weak"), ("reused", "Reused")) if row[key])
+             or "No warnings") for row in rows), "No credentials to check.")
 
 
 def _warn_health(vault: Vault, credential_id: int) -> None:
@@ -241,14 +336,14 @@ def _restore(vault: Vault, source: str) -> None:
         print("Restore cancelled")
         return
     safety = vault.restore(source, _password(prompt="Backup master password: "))
-    print(f"Backup restored. Previous vault saved to: {safety}")
+    print(f"Backup restored. Previous vault saved to: {_terminal_text(safety)}")
 
 
 def run(args: argparse.Namespace) -> None:
     if args.command == "init":
         with Vault.create(args.vault, args.admin, _password(confirm=True), args.history_limit):
             pass
-        print(f"Created encrypted vault: {args.vault}")
+        print(f"Created encrypted vault: {_terminal_text(args.vault)}")
         return
     if args.command == "generate":
         if not 1 <= args.count <= 20:
@@ -273,18 +368,9 @@ def run(args: argparse.Namespace) -> None:
             if args.generate:
                 print("Generated password saved; use 'copy' to retrieve it")
         elif args.command == "list":
-            rows = vault.list(args.query)
-            print("ID  SERVICE  USERNAME  WEBSITE  UPDATED  SCOPE")
-            for row in rows:
-                print(f"{row['id']}  {row['service']}  {row['username']}  {row['website']}  {row['updated_at']}  {'Private' if row['owner'] else 'Shared'}")
+            _list_credentials(vault, args.query)
         elif args.command == "show":
-            credential_id = _resolve_id(vault, args.id)
-            item = vault.get(credential_id)
-            print(f"Service:  {item['service']}")
-            print(f"Username: {item['username']}")
-            print(f"Website:  {item['website']}")
-            print(f"Scope:    {'Private' if item['owner'] else 'Shared'}")
-            print(f"Password: {item['password'] if args.reveal else '********'}")
+            _show_credential(vault, args.id, args.reveal)
         elif args.command == "edit-password":
             vault._require_write()
             new = generate_password() if args.generate else _password(prompt="New credential password: ")
@@ -303,8 +389,7 @@ def run(args: argparse.Namespace) -> None:
             _print_health(vault, args.id)
         elif args.command == "member":
             if args.member_command == "list":
-                for name, role in vault.member_roles():
-                    print(f"{name}  {role}")
+                _table(("MEMBER", "ROLE"), vault.member_roles(), "No members.")
             elif args.member_command == "add":
                 vault._require_admin()
                 vault.add_member(args.name, _password(confirm=True, prompt="New member password: "), args.role)
@@ -316,13 +401,13 @@ def run(args: argparse.Namespace) -> None:
                 vault.remove_member(args.name)
                 print("Member removed")
         elif args.command == "backup":
-            print(f"Encrypted backup created: {vault.backup(args.destination)}")
+            print(f"Encrypted backup created: {_terminal_text(vault.backup(args.destination))}")
         elif args.command == "restore":
             _restore(vault, args.source)
         elif args.command == "history":
             for version, item in enumerate(vault.history(args.id), 1):
-                password = item["password"] if args.reveal else "********"
-                print(f"{version}: {password}  replaced {item['replaced_at']}")
+                password = _terminal_text(item["password"]) if args.reveal else "********"
+                print(f"{version}: {password}  replaced {_terminal_text(item['replaced_at'])}")
         elif args.command == "copy":
             if args.history is None:
                 value = str(vault.get(args.id)["password"])
@@ -339,7 +424,7 @@ def main() -> None:
     try:
         run(_parser().parse_args())
     except (VaultError, RuntimeError, ValueError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        print(f"Error: {_terminal_text(exc)}", file=sys.stderr)
         raise SystemExit(1) from None
     except (sqlite3.Error, OSError):
         print("Error: Vault storage operation failed. Check file permissions and integrity.", file=sys.stderr)

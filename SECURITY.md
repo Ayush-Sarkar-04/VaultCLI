@@ -30,6 +30,7 @@ The helper receives its comparison digest over a pipe rather than through proces
 ## Limitations
 
 - Python cannot guarantee immediate removal of decrypted strings or keys from memory.
+- Terminal output escapes control and formatting characters in displayed entries. Clipboard copies retain the original password.
 - There is no password recovery, automatic synchronization, conflict merging or shared-key rotation.
 - Manual copies can diverge. Restrict filesystem permissions and use a trusted transfer channel.
 - An independent review and a trusted enforcement boundary would be needed for stronger guarantees against malicious vault editors.

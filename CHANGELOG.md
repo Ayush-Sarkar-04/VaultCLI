@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.3
+
+- Share credential display between the shell and CLI.
+- Escape terminal control characters and limit table column widths.
+- Validate shell arguments before running commands.
+
+## 1.0.2
+
+- Align credential, health, member and audit tables.
+- Group shell help by task and show helpful empty states.
+
 ## 1.0.1
 
 - Lock writes before checking credential scope and permissions.
