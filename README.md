@@ -1,60 +1,82 @@
 # VaultCLI
 
-A portable command-line password vault with authenticated encryption and automatic password history.
+VaultCLI is a Python command-line password manager. It stores credentials locally in a SQLite vault, encrypts passwords, and keeps a configurable history when a password changes.
 
-This first milestone supports one administrator and private credentials. Multi-member sharing and roles are deliberately deferred until the encryption and history foundation is proven.
+The current release supports one master password per vault. Family and team accounts, private and shared areas, and member roles are planned.
 
-## Install
+## Installation
 
-```bash
-python -m venv .venv
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
-pip install -e .
+Requires Python 3.10 or newer.
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -e .
 ```
 
-## Use
+On macOS or Linux, activate the environment with `source .venv/bin/activate`.
 
-```bash
+## Getting started
+
+```powershell
 vault --vault family.vault init --admin ayush
 vault --vault family.vault add Instagram ayush@example.com
 vault --vault family.vault list
-vault --vault family.vault edit-password 1
-vault --vault family.vault history 1
-vault --vault family.vault copy 1 --timeout 30
-vault generate --length 24 --count 3
+vault --vault family.vault show 1
 ```
 
-For normal use, unlock once and run several commands:
+The CLI prompts for passwords without displaying them. The admin name is a label in this release and does not create a separate login.
+
+## Commands
+
+| Task | Example |
+| --- | --- |
+| Generate passwords | `vault generate --length 24 --count 3` |
+| Generate a password while adding | `vault --vault family.vault add GitHub ayush@example.com --generate` |
+| Find an entry | `vault --vault family.vault show Instagram` |
+| Reveal a password | `vault --vault family.vault show 1 --reveal` |
+| Change a password | `vault --vault family.vault edit-password 1` |
+| View history | `vault --vault family.vault history 1` |
+| Copy a password | `vault --vault family.vault copy 1 --timeout 30` |
+| Delete an entry and its history | `vault --vault family.vault delete 1` |
+
+Set the history limit when creating a vault with `init --admin ayush --history-limit 10`. Use `history 1 --reveal` to display old passwords. A service name must identify exactly one entry.
+
+## Interactive shell
+
+Unlock once for several commands:
 
 ```text
 vault --vault family.vault shell
 vault> list
-vault> show 1
+vault> show Instagram
 vault> edit 1
 vault> history 1
-vault> copy 1 30
 vault> lock
 ```
 
-Passwords are requested interactively and should never be supplied as command arguments.
+Type only the command after the `vault>` prompt. Type `help` for available commands.
 
-## Audit and backups
+## Audit and backup
 
-```bash
+```powershell
 vault --vault family.vault audit --limit 20
 vault --vault family.vault backup family-backup.vault
 vault --vault family.vault restore family-backup.vault
 ```
 
-Restore asks for confirmation and the backup's master password. It validates the backup and saves the previous vault as `family.vault.before-restore`. Move that safety copy to a secure location before another restore. Backups retain the vault's encrypted passwords and readable metadata. Audit entries record credential changes and backup operations from this version onward.
+Restore requires confirmation and the backup's master password. It validates the backup and saves the previous vault as `family.vault.before-restore`. An existing safety copy prevents another restore until you move it to a secure location. Backups retain encrypted passwords and readable metadata.
 
-## Test
+## Testing
 
-```bash
+```powershell
 python -m unittest discover -s tests -v
 ```
 
-## Current boundary
+GitHub Actions runs the test suite on pushes and pull requests.
 
-The vault is local and has no synchronization or merge support. Treat one file as authoritative. This project has not received an independent security audit and should not yet protect critical real-world credentials.
+## Project status
 
+Implemented features include password encryption, credential management, password history, generation, clipboard copying, an interactive shell, audit logging, and backup and restore.
+
+Planned work includes member accounts, private and shared credentials, roles, and password strength and reuse checks. The current vault has no synchronization or merge support. See [SECURITY.md](SECURITY.md) for limitations before using it.
