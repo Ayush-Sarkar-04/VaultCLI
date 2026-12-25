@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.1
+
+- Lock writes before checking credential scope and permissions.
+- Keep clipboard comparison digests out of process arguments.
+- Reserve credential IDs across deletions and validate history limits.
+- Add regression tests and upgrade the vault format on unlock.
+
 ## 1.0.0
 
 - Complete the offline CLI feature scope with member roles and private/shared credentials.

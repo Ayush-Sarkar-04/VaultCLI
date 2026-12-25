@@ -13,6 +13,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 
+_SQLITE_MAX_INT = 2**63 - 1
 
 class VaultError(Exception):
     """A safe-to-display vault error."""
@@ -63,8 +64,8 @@ class Vault:
         path = Path(path)
         if not admin.strip():
             raise VaultError("Admin username cannot be empty")
-        if history_limit < 0:
-            raise VaultError("History limit cannot be negative")
+        if not 0 <= history_limit <= _SQLITE_MAX_INT:
+            raise VaultError("History limit must be between 0 and SQLite's maximum integer")
 
         if not password:
             raise VaultError("Master password cannot be empty")
@@ -135,12 +136,12 @@ class Vault:
         try:
             db = sqlite3.connect(path)
             rows = dict(db.execute("SELECT key, value FROM metadata"))
-            if rows.get("format_version") not in (b"1", b"2"):
+            if rows.get("format_version") not in (b"1", b"2", b"3"):
                 raise VaultError("Unsupported vault format version")
             if not isinstance(rows.get("admin"), bytes) or not isinstance(rows.get("wrapped_key"), bytes):
                 raise VaultError("Invalid vault metadata")
             admin_name = rows["admin"].decode()
-            if not admin_name.strip() or int(rows["history_limit"]) < 0:
+            if not admin_name.strip() or not 0 <= int(rows["history_limit"]) <= _SQLITE_MAX_INT:
                 raise VaultError("Invalid vault metadata")
             is_admin = member is None or member.casefold() == admin_name.casefold()
             if is_admin:
@@ -183,6 +184,41 @@ class Vault:
 
     @staticmethod
     def _upgrade(db: sqlite3.Connection) -> None:
+        version = db.execute("SELECT value FROM metadata WHERE key = 'format_version'").fetchone()[0]
+        if version == b"1":
+            Vault._upgrade_v1(db)
+        elif version not in (b"2", b"3"):
+            raise VaultError("Unsupported vault format version")
+        if version == b"3":
+            row = db.execute("SELECT value FROM metadata WHERE key = 'next_credential_id'").fetchone()
+            try:
+                next_id = int(row[0])
+            except (TypeError, ValueError) as exc:
+                raise VaultError("Invalid credential ID counter") from exc
+            highest = db.execute(
+                "SELECT MAX(value) FROM (SELECT id AS value FROM credentials "
+                "UNION ALL SELECT credential_id AS value FROM audit_log)"
+            ).fetchone()[0] or 0
+            if not highest < next_id <= _SQLITE_MAX_INT + 1:
+                raise VaultError("Invalid credential ID counter")
+            return
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            # Include deleted IDs retained in the audit log.
+            highest = db.execute(
+                "SELECT MAX(value) FROM (SELECT id AS value FROM credentials "
+                "UNION ALL SELECT credential_id AS value FROM audit_log)"
+            ).fetchone()[0] or 0
+            db.execute("INSERT OR REPLACE INTO metadata VALUES ('next_credential_id', ?)",
+                       (str(highest + 1).encode(),))
+            db.execute("UPDATE metadata SET value = ? WHERE key = 'format_version'", (b"3",))
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+
+    @staticmethod
+    def _upgrade_v1(db: sqlite3.Connection) -> None:
         """Upgrade an authenticated v1 vault. Existing credentials become shared."""
         version = db.execute("SELECT value FROM metadata WHERE key = 'format_version'").fetchone()[0]
         if version == b"2":
@@ -246,6 +282,8 @@ class Vault:
 
     @contextmanager
     def _transaction(self):
+        # Take the write lock before permission checks or reading encryption keys.
+        self._db.execute("BEGIN IMMEDIATE")
         try:
             yield
             self._db.commit()
@@ -315,6 +353,9 @@ class Vault:
         wrapped = _encrypt(wrapping_key, self._key.hex(), ("member-key-v1:" + name).encode())
         private = _encrypt(wrapping_key, secrets.token_bytes(32).hex(), ("private-key-v2:" + name).encode())
         with self._transaction():
+            self._require_admin()
+            if any(existing.casefold() == name.casefold() for existing in self.members()):
+                raise VaultError("Member name already exists")
             self._db.execute("INSERT INTO members(name, salt, wrapped_key, role) VALUES (?, ?, ?, ?)", (name, salt, wrapped, role))
             self._db.execute("INSERT INTO private_keys VALUES (?, ?)", (name, private))
             self._audit("member_added")
@@ -324,6 +365,7 @@ class Vault:
         if role not in ("admin", "editor", "viewer"):
             raise VaultError("Invalid member role")
         with self._transaction():
+            self._require_admin()
             cursor = self._db.execute("UPDATE members SET role = ? WHERE name = ?", (role, name))
             if not cursor.rowcount:
                 raise VaultError("Member not found or cannot change vault owner role")
@@ -338,6 +380,7 @@ class Vault:
         new_private_key = secrets.token_bytes(32)
         private = _encrypt(wrapping_key, new_private_key.hex(), ("private-key-v2:" + self.member).encode())
         with self._transaction():
+            self._refresh_role()
             entries = self._db.execute("SELECT id, password FROM credentials WHERE owner = ?", (self.member,)).fetchall()
             for entry in entries:
                 aad = f"credential:{entry['id']}".encode()
@@ -368,6 +411,7 @@ class Vault:
     def remove_member(self, name: str) -> None:
         self._require_admin()
         with self._transaction():
+            self._require_admin()
             member = self._db.execute("SELECT name FROM members WHERE name = ?", (name,)).fetchone()
             if not member:
                 raise VaultError("Member not found or cannot remove administrator")
@@ -392,21 +436,33 @@ class Vault:
     @property
     def history_limit(self) -> int:
         row = self._db.execute("SELECT value FROM metadata WHERE key = 'history_limit'").fetchone()
-        return int(row[0])
+        try:
+            limit = int(row[0])
+        except (TypeError, ValueError) as exc:
+            raise VaultError("Invalid history limit") from exc
+        if not 0 <= limit <= _SQLITE_MAX_INT:
+            raise VaultError("Invalid history limit")
+        return limit
 
     def add(self, service: str, username: str, password: str, website: str = "", private: bool = False) -> int:
-        self._require_write()
         if not service.strip() or not username.strip() or not password:
             raise VaultError("Service, username, and password are required")
         now = _now()
         try:
             with self._transaction():
+                self._require_write()
                 owner = self.member if private else None
-                cursor = self._db.execute(
-                    "INSERT INTO credentials(service, username, website, created_at, updated_at, owner) VALUES (?, ?, ?, ?, ?, ?)",
-                    (service.strip(), username.strip(), website.strip(), now, now, owner),
+                credential_id = int(self._db.execute(
+                    "SELECT value FROM metadata WHERE key = 'next_credential_id'"
+                ).fetchone()[0])
+                if not 1 <= credential_id <= _SQLITE_MAX_INT:
+                    raise VaultError("Credential ID space exhausted or invalid")
+                self._db.execute("UPDATE metadata SET value = ? WHERE key = 'next_credential_id'",
+                                 (str(credential_id + 1).encode(),))
+                self._db.execute(
+                    "INSERT INTO credentials(id, service, username, website, created_at, updated_at, owner) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (credential_id, service.strip(), username.strip(), website.strip(), now, now, owner),
                 )
-                credential_id = cursor.lastrowid
                 encrypted = _encrypt(self._entry_key(owner), password, f"credential:{credential_id}".encode())
                 self._db.execute("UPDATE credentials SET password = ? WHERE id = ?", (encrypted, credential_id))
                 self._audit("credential_added", credential_id, owner)
@@ -433,9 +489,9 @@ class Vault:
         return result
 
     def delete(self, credential_id: int) -> None:
-        self._require_write()
-        current = self.get(credential_id)
         with self._transaction():
+            self._require_write()
+            current = self.get(credential_id)
             cursor = self._db.execute("DELETE FROM credentials WHERE id = ?", (credential_id,))
             if cursor.rowcount == 0:
                 raise VaultError(f"Credential {credential_id} not found")
@@ -443,15 +499,15 @@ class Vault:
 
     def set_scope(self, credential_id: int, private: bool) -> None:
         """Move a visible credential and its history between shared and own private storage."""
-        self._require_write()
-        current = self.get(credential_id)
-        owner = self.member if private else None
-        if current["owner"] == owner:
-            return
-        history = self.history(credential_id)
-        key = self._entry_key(owner)
         try:
             with self._transaction():
+                self._require_write()
+                current = self.get(credential_id)
+                owner = self.member if private else None
+                if current["owner"] == owner:
+                    return
+                history = self.history(credential_id)
+                key = self._entry_key(owner)
                 self._db.execute(
                     "UPDATE credentials SET owner = ?, password = ?, updated_at = ? WHERE id = ?",
                     (owner, _encrypt(key, str(current["password"]), f"credential:{credential_id}".encode()),
@@ -465,15 +521,15 @@ class Vault:
             raise VaultError("That service and username already exist in the destination") from exc
 
     def update_password(self, credential_id: int, new_password: str) -> None:
-        self._require_write()
         if not new_password:
             raise VaultError("Password cannot be empty")
-        current = self.get(credential_id)
-        key = self._entry_key(current["owner"])
-        if current["password"] == new_password:
-            raise VaultError("New password must differ from the current password")
         now = _now()
         with self._transaction():
+            self._require_write()
+            current = self.get(credential_id)
+            key = self._entry_key(current["owner"])
+            if current["password"] == new_password:
+                raise VaultError("New password must differ from the current password")
             history = _encrypt(key, str(current["password"]), f"history:{credential_id}".encode())
             self._db.execute(
                 "INSERT INTO password_history(credential_id, password, replaced_at) VALUES (?, ?, ?)",
@@ -525,19 +581,15 @@ class Vault:
         if destination.exists():
             raise VaultError(f"Backup already exists: {destination}")
         destination.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            destination.touch(mode=0o600, exist_ok=False)
-            with closing(sqlite3.connect(destination)) as backup_db:
-                self._db.backup(backup_db)
-            with closing(sqlite3.connect(destination)) as check_db:
-                if check_db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                    raise VaultError("Backup integrity check failed")
-            with self._transaction():
-                self._audit("backup_created")
-            return destination
-        except Exception:
-            # Keep any created file for inspection; never remove a competing file.
-            raise
+        destination.touch(mode=0o600, exist_ok=False)
+        with closing(sqlite3.connect(destination)) as backup_db:
+            self._db.backup(backup_db)
+        with closing(sqlite3.connect(destination)) as check_db:
+            if check_db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise VaultError("Backup integrity check failed")
+        with self._transaction():
+            self._audit("backup_created")
+        return destination
 
     def restore(self, source: str | Path, password: str) -> Path:
         self._require_admin()
@@ -556,11 +608,11 @@ class Vault:
                     if snapshot.execute("PRAGMA foreign_key_check").fetchone():
                         raise VaultError("Backup contains broken references")
                     rows = dict(snapshot.execute("SELECT key, value FROM metadata"))
-                    if rows.get("format_version") not in (b"1", b"2"):
+                    if rows.get("format_version") not in (b"1", b"2", b"3"):
                         raise VaultError("Unsupported vault format version")
                     wrapping_key = _derive_key(password, rows["salt"])
                     key = bytes.fromhex(_decrypt(wrapping_key, rows["wrapped_key"], b"vault-key-v1"))
-                    if len(key) != 32 or int(rows["history_limit"]) < 0:
+                    if len(key) != 32 or not 0 <= int(rows["history_limit"]) <= _SQLITE_MAX_INT:
                         raise VaultError("Invalid backup metadata")
                     admin_name = rows["admin"].decode()
                     if not admin_name.strip():
@@ -623,8 +675,6 @@ def generate_password(length: int = 20, symbols: bool = True) -> str:
     groups = [string.ascii_lowercase, string.ascii_uppercase, string.digits]
     if symbols:
         groups.append("!@#$%^&*()-_=+")
-    if length < len(groups):
-        raise VaultError("Password is too short for the selected requirements")
     chars = [secrets.choice(group) for group in groups]
     alphabet = "".join(groups)
     chars.extend(secrets.choice(alphabet) for _ in range(length - len(chars)))

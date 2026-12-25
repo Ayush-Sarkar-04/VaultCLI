@@ -6,8 +6,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from vaultcli.core import Vault, VaultError, _derive_key, _encrypt
+from vaultcli.core import Vault, VaultError, _decrypt, _derive_key, _encrypt
 
 
 class IntegrationTests(unittest.TestCase):
@@ -129,6 +130,52 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT value FROM metadata WHERE key = 'format_version'").fetchone()[0], b"1")
             self.assertNotIn("role", [r[1] for r in db.execute("PRAGMA table_info(members)")])
             self.assertEqual(db.execute("SELECT COUNT(*) FROM password_history").fetchone()[0], 1)
+
+    def test_private_transition_cannot_interleave_with_password_update(self):
+        with Vault.create(self.path, "owner", "owner-pass") as owner:
+            ident = owner.add("Service", "user", "old")
+            owner.add_member("alice", "alice-pass", "editor")
+            owner._db.execute("PRAGMA busy_timeout = 0")
+            with Vault.open(self.path, "alice-pass", "alice") as alice:
+                original_get = alice.get
+
+                def try_concurrent_move(credential_id):
+                    current = original_get(credential_id)
+                    with self.assertRaises(sqlite3.OperationalError):
+                        owner.set_scope(credential_id, True)
+                    return current
+
+                with patch.object(alice, "get", side_effect=try_concurrent_move):
+                    alice.update_password(ident, "new")
+                owner.set_scope(ident, True)
+                with self.assertRaises(VaultError):
+                    alice.update_password(ident, "another")
+                blob = owner._db.execute("SELECT password FROM credentials WHERE id = ?", (ident,)).fetchone()[0]
+                with self.assertRaises(VaultError):
+                    _decrypt(alice._key, blob, f"credential:{ident}".encode())
+                self.assertEqual(owner.get(ident)["password"], "new")
+
+    def test_deleted_ids_stay_reserved_after_upgrade(self):
+        with Vault.create(self.path, "owner", "owner-pass") as vault:
+            ident = vault.add("Old", "user", "secret")
+            vault.delete(ident)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE metadata SET value = ? WHERE key = 'format_version'", (b"2",))
+            db.execute("DELETE FROM metadata WHERE key = 'next_credential_id'")
+        with Vault.open(self.path, "owner-pass") as vault:
+            self.assertGreater(vault.add("New", "user", "new"), ident)
+        with Vault.open(self.path, "owner-pass") as vault:
+            self.assertGreater(vault.add("Another", "user", "new"), ident + 1)
+
+    def test_history_limit_rejects_sqlite_overflow(self):
+        with self.assertRaises(VaultError):
+            Vault.create(self.path, "owner", "owner-pass", 2**63)
+        self.assertFalse(self.path.exists())
+        Vault.create(self.path, "owner", "owner-pass").close()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE metadata SET value = ? WHERE key = 'history_limit'", (str(2**63).encode(),))
+        with self.assertRaises(VaultError):
+            Vault.open(self.path, "owner-pass")
 
 
 if __name__ == "__main__":

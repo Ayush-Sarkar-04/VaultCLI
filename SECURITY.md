@@ -25,6 +25,8 @@ Health checks compare visible current passwords and use local length, variety an
 
 Clipboard clearing is best effort. The helper clears the clipboard after the delay only if its contents have not changed. Other programs may read it before clearing. Reveal commands can leave passwords in terminal scrollback.
 
+The helper receives its comparison digest over a pipe rather than through process arguments. If helper startup fails, the CLI attempts to clear its own clipboard value immediately.
+
 ## Limitations
 
 - Python cannot guarantee immediate removal of decrypted strings or keys from memory.

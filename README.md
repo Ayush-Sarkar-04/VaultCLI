@@ -92,7 +92,9 @@ vault --vault family.vault restore family-backup.vault
 
 Restore requires an admin and the backup owner's master password. It validates a snapshot before replacing the active vault and saves the old vault as `family.vault.before-restore`. Move an existing safety copy to a secure location before restoring again. Other members' private passwords cannot be verified without their passwords.
 
-Vaults from v0.3 and v0.5 upgrade on successful unlock. Existing entries remain shared and existing members become editors. Securely copy the original vault before upgrading. Older versions cannot open the upgraded format.
+Vaults from v0.3 through v1.0.0 upgrade on successful unlock. Legacy entries remain shared and legacy v0.5 members become editors. Securely copy the original vault before upgrading. Older versions cannot open the upgraded format.
+
+New credential IDs increase monotonically within the current vault. Restoring an older backup also restores its ID counter.
 
 For multiple devices, transfer the vault file manually using a trusted channel. Keep one authoritative copy and avoid concurrent edits. VaultCLI does not sync or merge files.
 
@@ -106,4 +108,4 @@ The suite covers CLI flows, permissions, private keys, migration, backup and res
 
 ## Release scope
 
-Version 1.0 completes the planned offline CLI scope. It includes password history, generation, health checks, clipboard copying, audit logs, backup and restore, member roles, and private and shared entries. Security limitations and the trust model are in [SECURITY.md](SECURITY.md).
+Version 1.0.1 fixes concurrent credential updates, clipboard helper exposure, ID reuse and history-limit validation. The offline CLI includes password history, generation, health checks, clipboard copying, audit logs, backup and restore, member roles, and private and shared entries. Security limitations and the trust model are in [SECURITY.md](SECURITY.md).

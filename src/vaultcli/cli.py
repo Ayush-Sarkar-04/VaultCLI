@@ -29,6 +29,16 @@ def _password(confirm: bool = False, prompt: str = "Master password: ") -> str:
     return value
 
 
+def _resolve_id(vault: Vault, identifier: str) -> int:
+    try:
+        return int(identifier)
+    except ValueError:
+        matches = [row for row in vault.list() if row["service"].casefold() == identifier.casefold()]
+        if len(matches) != 1:
+            raise VaultError("Service name must match exactly one entry; use its numeric ID instead")
+        return matches[0]["id"]
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="vault", description="Portable encrypted password vault")
     parser.add_argument("--vault", type=Path, default=Path("vault.db"), help="vault file (default: vault.db)")
@@ -130,14 +140,7 @@ def _shell(vault: Vault) -> None:
                 for row in rows:
                     print(f"{row['id']}  {row['service']}  {row['username']}  {row['website']}  {row['updated_at']}  {'Private' if row['owner'] else 'Shared'}")
             elif command == "show" and values:
-                try:
-                    credential_id = int(values[0])
-                except ValueError:
-                    matches = [row for row in vault.list(values[0]) if row["service"].casefold() == values[0].casefold()]
-                    if len(matches) != 1:
-                        print("Service name must match exactly one entry; use its numeric ID instead.")
-                        continue
-                    credential_id = matches[0]["id"]
+                credential_id = _resolve_id(vault, values[0])
                 item = vault.get(credential_id)
                 reveal = "--reveal" in values[1:]
                 print(f"Service:  {item['service']}")
@@ -275,13 +278,7 @@ def run(args: argparse.Namespace) -> None:
             for row in rows:
                 print(f"{row['id']}  {row['service']}  {row['username']}  {row['website']}  {row['updated_at']}  {'Private' if row['owner'] else 'Shared'}")
         elif args.command == "show":
-            try:
-                credential_id = int(args.id)
-            except ValueError:
-                matches = [row for row in vault.list(args.id) if row["service"].casefold() == args.id.casefold()]
-                if len(matches) != 1:
-                    raise VaultError("Service name must match exactly one entry; use its numeric ID instead")
-                credential_id = matches[0]["id"]
+            credential_id = _resolve_id(vault, args.id)
             item = vault.get(credential_id)
             print(f"Service:  {item['service']}")
             print(f"Username: {item['username']}")
