@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -46,7 +47,7 @@ class VaultTests(unittest.TestCase):
     def test_corrupted_ciphertext_is_rejected(self):
         with Vault.create(self.path, "admin", "master-password") as vault:
             credential_id = vault.add("GitHub", "person@example.com", "saved-password")
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE credentials SET password = ? WHERE id = ?", (b"corrupt", credential_id))
         with Vault.open(self.path, "master-password") as vault:
             with self.assertRaises(VaultError):
@@ -72,7 +73,7 @@ class VaultTests(unittest.TestCase):
 
     def test_unsupported_format_is_rejected(self):
         Vault.create(self.path, "admin", "master-password").close()
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE metadata SET value = ? WHERE key = 'format_version'", (b"99",))
         with self.assertRaisesRegex(VaultError, "Unsupported vault format"):
             Vault.open(self.path, "master-password")
@@ -94,7 +95,7 @@ class VaultTests(unittest.TestCase):
 
     def test_database_integrity(self):
         Vault.create(self.path, "admin", "master-password").close()
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "delete")
 
@@ -229,7 +230,7 @@ class VaultTests(unittest.TestCase):
 
     def test_legacy_vault_gets_member_table_after_admin_unlock(self):
         Vault.create(self.path, "admin", "master-password").close()
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE metadata SET value = ? WHERE key = 'format_version'", (b"1",))
             db.execute("DROP TABLE private_keys")
             db.execute("DROP TABLE members")

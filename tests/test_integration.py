@@ -1,5 +1,6 @@
 import os
 import sqlite3
+from contextlib import closing
 import subprocess
 import sys
 import tempfile
@@ -58,7 +59,7 @@ class IntegrationTests(unittest.TestCase):
             ident = vault.add("GitHub", "user", "original")
             vault.backup(backup)
             vault.update_password(ident, "current")
-            with sqlite3.connect(backup) as db:
+            with closing(sqlite3.connect(backup)) as db, db:
                 db.execute("UPDATE credentials SET password = ? WHERE id = ?", (b"bad", ident))
             with self.assertRaises(VaultError):
                 vault.restore(backup, "owner-pass")
@@ -70,7 +71,7 @@ class IntegrationTests(unittest.TestCase):
         with Vault.create(self.path, "owner", "owner-pass") as vault:
             ident = vault.add("Private", "user", "private", private=True)
             vault.backup(backup)
-            with sqlite3.connect(backup) as db:
+            with closing(sqlite3.connect(backup)) as db, db:
                 db.execute("DELETE FROM private_keys WHERE name = 'owner'")
             with self.assertRaises(VaultError):
                 vault.restore(backup, "owner-pass")
@@ -81,7 +82,7 @@ class IntegrationTests(unittest.TestCase):
         salt = b"s" * 16
         key = b"k" * 32
         wrapped = _encrypt(_derive_key("owner-pass", salt), key.hex(), b"vault-key-v1")
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.executescript("""
                 CREATE TABLE metadata (key TEXT PRIMARY KEY, value BLOB NOT NULL);
                 CREATE TABLE credentials (id INTEGER PRIMARY KEY, service TEXT NOT NULL COLLATE NOCASE,
@@ -124,7 +125,7 @@ class IntegrationTests(unittest.TestCase):
         self.legacy_vault(break_upgrade=True)
         with self.assertRaises(VaultError):
             Vault.open(self.path, "owner-pass")
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute("SELECT value FROM metadata WHERE key = 'format_version'").fetchone()[0], b"1")
             self.assertNotIn("role", [r[1] for r in db.execute("PRAGMA table_info(members)")])
             self.assertEqual(db.execute("SELECT COUNT(*) FROM password_history").fetchone()[0], 1)
