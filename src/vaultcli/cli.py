@@ -33,6 +33,7 @@ def _parser() -> argparse.ArgumentParser:
     add.add_argument("username")
     add.add_argument("--website", default="")
     add.add_argument("--generate", action="store_true")
+    add.add_argument("--private", action="store_true", help="encrypt for the current member only")
 
     listing = sub.add_parser("list", help="list credentials")
     listing.add_argument("--query", default="")
@@ -43,6 +44,9 @@ def _parser() -> argparse.ArgumentParser:
 
     delete = sub.add_parser("delete", help="delete a credential and its password history")
     delete.add_argument("id", type=int)
+    scope = sub.add_parser("scope", help="move a credential between private and shared storage")
+    scope.add_argument("id", type=int)
+    scope.add_argument("scope", choices=("private", "shared"))
 
     audit = sub.add_parser("audit", help="show recent vault changes")
     audit.add_argument("--limit", type=int, default=100)
@@ -67,13 +71,19 @@ def _parser() -> argparse.ArgumentParser:
     generate.add_argument("--no-symbols", action="store_true")
     generate.add_argument("--count", type=int, default=1)
     sub.add_parser("shell", help="unlock once and run commands interactively")
+    sub.add_parser("passwd", help="change your login password")
     health = sub.add_parser("health", help="check current passwords for weakness and reuse")
     health.add_argument("id", nargs="?", type=int, help="optional credential ID")
     member = sub.add_parser("member", help="manage member logins as administrator")
     member_sub = member.add_subparsers(dest="member_command", required=True)
     member_sub.add_parser("list")
-    member_sub.add_parser("add").add_argument("name")
+    member_add = member_sub.add_parser("add")
+    member_add.add_argument("name")
+    member_add.add_argument("--role", choices=("admin", "editor", "viewer"), default="editor")
     member_sub.add_parser("remove").add_argument("name")
+    role = member_sub.add_parser("role", help="change a member's role")
+    role.add_argument("name")
+    role.add_argument("role", choices=("admin", "editor", "viewer"))
     return parser
 
 
@@ -100,14 +110,14 @@ def _shell(vault: Vault) -> None:
                 print("Vault locked")
                 return
             if command == "help":
-                print("Commands: list [query], show ID|SERVICE [--reveal], add SERVICE USERNAME, edit ID,")
+                print("Commands: list [query], show ID|SERVICE [--reveal], add SERVICE USERNAME [--private], edit ID,")
                 print("          delete ID, history ID [--reveal], copy ID [timeout], audit, backup PATH, restore PATH")
-                print("          health [ID], generate [length], lock")
+                print("          scope ID private|shared, health [ID], generate [length], passwd, lock")
             elif command == "list":
                 rows = vault.list(" ".join(values))
-                print("ID  SERVICE  USERNAME  WEBSITE  UPDATED")
+                print("ID  SERVICE  USERNAME  WEBSITE  UPDATED  SCOPE")
                 for row in rows:
-                    print(f"{row['id']}  {row['service']}  {row['username']}  {row['website']}  {row['updated_at']}")
+                    print(f"{row['id']}  {row['service']}  {row['username']}  {row['website']}  {row['updated_at']}  {'Private' if row['owner'] else 'Shared'}")
             elif command == "show" and values:
                 try:
                     credential_id = int(values[0])
@@ -122,9 +132,13 @@ def _shell(vault: Vault) -> None:
                 print(f"Service:  {item['service']}")
                 print(f"Username: {item['username']}")
                 print(f"Website:  {item['website']}")
+                print(f"Scope:    {'Private' if item['owner'] else 'Shared'}")
                 print(f"Password: {item['password'] if reveal else '********'}")
             elif command == "add" and len(values) >= 2:
-                credential_id = vault.add(values[0], values[1], _password(prompt="Credential password: "))
+                if any(value != "--private" for value in values[2:]):
+                    raise VaultError("Usage: add SERVICE USERNAME [--private]")
+                credential_id = vault.add(values[0], values[1], _password(prompt="Credential password: "),
+                                          private="--private" in values[2:])
                 print(f"Added credential {credential_id}")
                 _warn_health(vault, credential_id)
             elif command == "edit" and values:
@@ -134,6 +148,12 @@ def _shell(vault: Vault) -> None:
             elif command == "delete" and values:
                 vault.delete(int(values[0]))
                 print(f"Deleted credential {values[0]} and its password history")
+            elif command == "scope" and len(values) == 2 and values[1] in ("private", "shared"):
+                vault.set_scope(int(values[0]), values[1] == "private")
+                print("Credential scope updated")
+            elif command == "passwd":
+                vault.change_login_password(_new_login_password())
+                print("Login password changed")
             elif command == "audit":
                 _print_audit(vault, int(values[0]) if values else 100)
             elif command == "health":
@@ -162,6 +182,13 @@ def _shell(vault: Vault) -> None:
 def _print_audit(vault: Vault, limit: int) -> None:
     for row in vault.audit_log(limit):
         print(f"{row['occurred_at']}  {row['action']}  credential={row['credential_id'] or '-'}")
+
+
+def _new_login_password() -> str:
+    value = getpass.getpass("New login password: ")
+    if value != getpass.getpass("Confirm new login password: "):
+        raise VaultError("Passwords do not match")
+    return value
 
 
 def _print_health(vault: Vault, credential_id: int | None = None) -> None:
@@ -208,18 +235,21 @@ def run(args: argparse.Namespace) -> None:
     with Vault.open(args.vault, _password(), args.member) as vault:
         if args.command == "shell":
             _shell(vault)
+        elif args.command == "passwd":
+            vault.change_login_password(_new_login_password())
+            print("Login password changed")
         elif args.command == "add":
             password = generate_password() if args.generate else _password(prompt="Credential password: ")
-            credential_id = vault.add(args.service, args.username, password, args.website)
+            credential_id = vault.add(args.service, args.username, password, args.website, args.private)
             print(f"Added credential {credential_id}")
             _warn_health(vault, credential_id)
             if args.generate:
                 print("Generated password saved; use 'copy' to retrieve it")
         elif args.command == "list":
             rows = vault.list(args.query)
-            print("ID  SERVICE  USERNAME  WEBSITE  UPDATED")
+            print("ID  SERVICE  USERNAME  WEBSITE  UPDATED  SCOPE")
             for row in rows:
-                print(f"{row['id']}  {row['service']}  {row['username']}  {row['website']}  {row['updated_at']}")
+                print(f"{row['id']}  {row['service']}  {row['username']}  {row['website']}  {row['updated_at']}  {'Private' if row['owner'] else 'Shared'}")
         elif args.command == "show":
             try:
                 credential_id = int(args.id)
@@ -232,6 +262,7 @@ def run(args: argparse.Namespace) -> None:
             print(f"Service:  {item['service']}")
             print(f"Username: {item['username']}")
             print(f"Website:  {item['website']}")
+            print(f"Scope:    {'Private' if item['owner'] else 'Shared'}")
             print(f"Password: {item['password'] if args.reveal else '********'}")
         elif args.command == "edit-password":
             new = generate_password() if args.generate else _password(prompt="New credential password: ")
@@ -241,18 +272,24 @@ def run(args: argparse.Namespace) -> None:
         elif args.command == "delete":
             vault.delete(args.id)
             print(f"Deleted credential {args.id} and its password history")
+        elif args.command == "scope":
+            vault.set_scope(args.id, args.scope == "private")
+            print("Credential scope updated")
         elif args.command == "audit":
             _print_audit(vault, args.limit)
         elif args.command == "health":
             _print_health(vault, args.id)
         elif args.command == "member":
             if args.member_command == "list":
-                for name in vault.members():
-                    print(name)
+                for name, role in vault.member_roles():
+                    print(f"{name}  {role}")
             elif args.member_command == "add":
                 vault._require_admin()
-                vault.add_member(args.name, _password(confirm=True, prompt="New member password: "))
+                vault.add_member(args.name, _password(confirm=True, prompt="New member password: "), args.role)
                 print("Member added")
+            elif args.member_command == "role":
+                vault.set_role(args.name, args.role)
+                print("Member role updated")
             else:
                 vault.remove_member(args.name)
                 print("Member removed")

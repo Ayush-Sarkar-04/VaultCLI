@@ -230,7 +230,11 @@ class VaultTests(unittest.TestCase):
     def test_legacy_vault_gets_member_table_after_admin_unlock(self):
         Vault.create(self.path, "admin", "master-password").close()
         with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE metadata SET value = ? WHERE key = 'format_version'", (b"1",))
+            db.execute("DROP TABLE private_keys")
             db.execute("DROP TABLE members")
+            db.execute("DROP TABLE audit_log")
+            db.execute("CREATE TABLE audit_log (id INTEGER PRIMARY KEY, action TEXT NOT NULL, credential_id INTEGER, occurred_at TEXT NOT NULL)")
         with Vault.open(self.path, "master-password") as vault:
             vault.add_member("alice", "alice-password")
         with Vault.open(self.path, "alice-password", "alice") as vault:
@@ -243,6 +247,122 @@ class VaultTests(unittest.TestCase):
         with patch("vaultcli.cli._password", return_value="alice-password"), patch("builtins.print") as output:
             run(args)
         self.assertTrue(output.called)
+
+    def test_roles_and_private_entries_are_isolated(self):
+        with Vault.create(self.path, "owner", "owner-password") as vault:
+            shared = vault.add("Shared", "user", "shared-secret")
+            own = vault.add("Private", "user", "owner-secret", private=True)
+            vault.add_member("alice", "alice-password", "editor")
+            vault.add_member("bob", "bob-password", "viewer")
+        with Vault.open(self.path, "alice-password", "alice") as alice:
+            private = alice.add("Private", "user", "alice-secret", private=True)
+            alice.update_password(private, "alice-new-secret")
+            self.assertEqual(alice.history(private)[0]["password"], "alice-secret")
+            self.assertEqual([r["id"] for r in alice.list()], [private, shared])
+            with self.assertRaises(VaultError):
+                alice.get(own)
+            with self.assertRaises(VaultError):
+                alice.delete(own)
+        with Vault.open(self.path, "bob-password", "bob") as bob:
+            self.assertEqual([r["id"] for r in bob.list()], [shared])
+            self.assertEqual(bob.get(shared)["password"], "shared-secret")
+            for operation in (lambda: bob.add("X", "u", "p"), lambda: bob.delete(shared),
+                              lambda: bob.update_password(shared, "new"), lambda: bob.members(),
+                              lambda: bob.get(private), lambda: bob.history(own)):
+                with self.assertRaises(VaultError):
+                    operation()
+        with Vault.open(self.path, "owner-password") as vault:
+            self.assertEqual([r["id"] for r in vault.list()], [own, shared])
+            with self.assertRaises(VaultError):
+                vault.get(private)
+            with self.assertRaises(VaultError):
+                vault.remove_member("ALICE")
+            vault.set_role("bob", "editor")
+        with Vault.open(self.path, "bob-password", "bob") as bob:
+            bob.add("Other", "user", "new-secret")
+
+    def test_role_changes_apply_to_open_sessions(self):
+        with Vault.create(self.path, "owner", "owner-password") as owner:
+            owner.add_member("alice", "alice-password", "editor")
+            with Vault.open(self.path, "alice-password", "alice") as alice:
+                owner.set_role("alice", "viewer")
+                with self.assertRaises(VaultError):
+                    alice.add("GitHub", "user", "secret")
+                owner.remove_member("alice")
+                with self.assertRaises(VaultError):
+                    alice.list()
+
+    def test_private_ciphertext_uses_distinct_key(self):
+        from vaultcli.core import _decrypt
+        with Vault.create(self.path, "owner", "owner-password") as owner:
+            ident = owner.add("Private", "user", "owner-secret", private=True)
+            blob = owner._db.execute("SELECT password FROM credentials WHERE id = ?", (ident,)).fetchone()[0]
+            with self.assertRaises(VaultError):
+                _decrypt(owner._key, blob, f"credential:{ident}".encode())
+        self.assertNotIn(b"owner-secret", self.path.read_bytes())
+
+    def test_restore_preserves_private_entries(self):
+        backup = self.path.with_name("backup.vault")
+        with Vault.create(self.path, "owner", "owner-password") as owner:
+            ident = owner.add("Private", "user", "first", private=True)
+            owner.update_password(ident, "second")
+            owner.add_member("alice", "alice-password")
+        with Vault.open(self.path, "alice-password", "alice") as alice:
+            alice.add("Alice", "user", "alice-secret", private=True)
+        with Vault.open(self.path, "owner-password") as owner:
+            owner.backup(backup)
+            owner.update_password(ident, "third")
+            owner.restore(backup, "owner-password")
+            self.assertEqual(owner.get(ident)["password"], "second")
+            self.assertEqual(owner.history(ident)[0]["password"], "first")
+        with Vault.open(self.path, "alice-password", "alice") as alice:
+            self.assertEqual(alice.list()[0]["service"], "Alice")
+
+    def test_scope_change_reencrypts_history_and_respects_roles(self):
+        with Vault.create(self.path, "owner", "owner-password") as owner:
+            owner.add_member("alice", "alice-password", "editor")
+            ident = owner.add("GitHub", "user", "first")
+            owner.update_password(ident, "second")
+            owner.set_scope(ident, True)
+        with Vault.open(self.path, "alice-password", "alice") as alice:
+            self.assertEqual(alice.list(), [])
+            with self.assertRaises(VaultError):
+                alice.set_scope(ident, False)
+        with Vault.open(self.path, "owner-password") as owner:
+            self.assertEqual(owner.history(ident)[0]["password"], "first")
+            owner.set_scope(ident, False)
+        with Vault.open(self.path, "alice-password", "alice") as alice:
+            self.assertEqual(alice.get(ident)["password"], "second")
+            self.assertEqual(alice.history(ident)[0]["password"], "first")
+
+    def test_scope_conflict_preserves_original(self):
+        with Vault.create(self.path, "owner", "owner-password") as owner:
+            owner.add("GitHub", "user", "shared")
+            private = owner.add("GitHub", "user", "private", private=True)
+            with self.assertRaises(VaultError):
+                owner.set_scope(private, False)
+            self.assertEqual(owner.get(private)["password"], "private")
+
+    def test_login_password_change_rotates_private_key(self):
+        from vaultcli.core import _decrypt
+        with Vault.create(self.path, "owner", "owner-password") as owner:
+            owner.add_member("alice", "initial-password")
+        with Vault.open(self.path, "initial-password", "alice") as alice:
+            ident = alice.add("Private", "user", "first", private=True)
+            alice.update_password(ident, "second")
+            old_key = alice._private_key
+            with Vault.open(self.path, "initial-password", "alice") as stale:
+                alice.change_login_password("new-password")
+                with self.assertRaises(VaultError):
+                    stale.list()
+            blob = alice._db.execute("SELECT password FROM credentials WHERE id = ?", (ident,)).fetchone()[0]
+            with self.assertRaises(VaultError):
+                _decrypt(old_key, blob, f"credential:{ident}".encode())
+        with self.assertRaises(VaultError):
+            Vault.open(self.path, "initial-password", "alice")
+        with Vault.open(self.path, "new-password", "alice") as alice:
+            self.assertEqual(alice.get(ident)["password"], "second")
+            self.assertEqual(alice.history(ident)[0]["password"], "first")
 
 
 if __name__ == "__main__":
